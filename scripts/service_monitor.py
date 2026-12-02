@@ -128,6 +128,23 @@ DMK_LIFECYCLE_STATES = {
 }
 
 
+ATTENTION_STATES = {'healthy', 'observation_unreadable', 'attention_stopped', 'attention_stale'}
+
+
+def attention_heartbeat(command):
+    """Closed state of a Gateway's automatic attention (heartbeat) loop."""
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == 'dm.monitor.attention-heartbeat/v1'
+                and value['state'] in ATTENTION_STATES):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
+
+
 def dmk_lifecycle(command):
     try:
         result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
@@ -145,6 +162,8 @@ def probe(target):
     """Return only a closed health code; never expose response/tab/process data."""
     if target['kind'] == 'dmk_lifecycle':
         return dmk_lifecycle(target['command'])
+    if target['kind'] == 'attention_heartbeat':
+        return attention_heartbeat(target['command'])
     if target['kind'] == 'provider_auth':
         try:
             result = subprocess.run(target['command'], capture_output=True,
@@ -315,7 +334,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'provider_login_required', 'provider_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', 'matrix_local_capability_expiring', 'matrix_listener_unavailable',
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | DMK_LIFECYCLE_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | DMK_LIFECYCLE_STATES | ATTENTION_STATES
 
 
 class BindingChanged(ValueError):
@@ -341,7 +360,7 @@ class Monitor:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'attention_heartbeat'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -736,6 +755,12 @@ class Monitor:
                 'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input. Memory review still needs verification',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
+        if target['kind'] == 'attention_heartbeat':
+            summary = target['id'] + ': ' + {
+                'healthy': 'automatic attention is running',
+                'attention_stopped': 'automatic attention is stopped',
+                'attention_stale': 'automatic attention has not completed a check in the last three minutes',
+            }.get(reason, 'automatic attention could not be observed') + '.'
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited') else 'error'
         if prior and prior['processing_state'] == 'open':
@@ -758,6 +783,8 @@ class Monitor:
                                  if target['kind'] == 'provider_auth' else
                                  'Verify the selected conversation capture, daily review, memory retrieval and backup on this body.'
                                  if target['kind'] == 'dmk_lifecycle' else
+                                 'Inspect the Gateway heartbeat status and its stop reason, then resume it through the supported heartbeat control. Pending mail stays queued; never replay messages or turns.'
+                                 if target['kind'] == 'attention_heartbeat' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
                                  if target['kind'] in ('native_codex', 'incus_native', 'cgroup_memory', 'host_memory') else
                                  'Inspect the selected service and browser connection; recover explicitly and verify an actual operation. No models or automatic task retries.'),
