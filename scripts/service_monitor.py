@@ -129,6 +129,19 @@ DMK_LIFECYCLE_STATES = {
 
 
 ATTENTION_STATES = {'healthy', 'observation_unreadable', 'attention_stopped', 'attention_stale'}
+MAILBOX_STATES = {'healthy', 'observation_unreadable', 'mail_not_taken'}
+
+
+def closed_probe(command, schema, states):
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == schema and value['state'] in states):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
 
 
 def attention_heartbeat(command):
@@ -164,6 +177,8 @@ def probe(target):
         return dmk_lifecycle(target['command'])
     if target['kind'] == 'attention_heartbeat':
         return attention_heartbeat(target['command'])
+    if target['kind'] == 'mailbox_backlog':
+        return closed_probe(target['command'], 'dm.monitor.mailbox-backlog/v1', MAILBOX_STATES)
     if target['kind'] == 'provider_auth':
         try:
             result = subprocess.run(target['command'], capture_output=True,
@@ -334,7 +349,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'provider_login_required', 'provider_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', 'matrix_local_capability_expiring', 'matrix_listener_unavailable',
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | DMK_LIFECYCLE_STATES | ATTENTION_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | DMK_LIFECYCLE_STATES | ATTENTION_STATES | MAILBOX_STATES
 
 
 class BindingChanged(ValueError):
@@ -353,7 +368,7 @@ class Monitor:
             identifier(config[k])
         targets = config['targets']
         dmk_checks = sum(t.get('kind') == 'dmk_lifecycle' for t in targets)
-        attention_checks = sum(t.get('kind') == 'attention_heartbeat' for t in targets)
+        attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
         if (dmk_checks > 8 or attention_checks > 4
                 or not 1 <= len(targets) <= 16 + dmk_checks + attention_checks
                 or len({t['id'] for t in targets}) != len(targets)):
@@ -362,7 +377,7 @@ class Monitor:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'attention_heartbeat'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'attention_heartbeat', 'mailbox_backlog'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -763,6 +778,11 @@ class Monitor:
                 'attention_stopped': 'automatic attention is stopped',
                 'attention_stale': 'automatic attention has not completed a check in the last three minutes',
             }.get(reason, 'automatic attention could not be observed') + '.'
+        if target['kind'] == 'mailbox_backlog':
+            summary = target['id'] + ': ' + {
+                'healthy': 'every delivered message was taken',
+                'mail_not_taken': 'delivered messages are waiting more than five minutes to be taken',
+            }.get(reason, 'the mailbox could not be observed') + '.'
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited') else 'error'
         if prior and prior['processing_state'] == 'open':
@@ -787,6 +807,8 @@ class Monitor:
                                  if target['kind'] == 'dmk_lifecycle' else
                                  'Inspect the Gateway heartbeat status and its stop reason, then resume it through the supported heartbeat control. Pending mail stays queued; never replay messages or turns.'
                                  if target['kind'] == 'attention_heartbeat' else
+                                 'Check that the host integrator is running and reading its inbox. Delivered mail stays in the mailbox; never resend or replay it.'
+                                 if target['kind'] == 'mailbox_backlog' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
                                  if target['kind'] in ('native_codex', 'incus_native', 'cgroup_memory', 'host_memory') else
                                  'Inspect the selected service and browser connection; recover explicitly and verify an actual operation. No models or automatic task retries.'),

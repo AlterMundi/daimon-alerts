@@ -38,5 +38,25 @@ class AttentionProbeTests(unittest.TestCase):
             self.assertEqual(monitor.attention_heartbeat(['/bin/false']), 'observation_unreadable')
 
 
+class MailboxBacklogProbeTests(unittest.TestCase):
+    def test_backlog_states(self):
+        import sqlite3
+        spec3 = importlib.util.spec_from_file_location('mprobe', ROOT / 'scripts' / 'mailbox_backlog_probe.py')
+        mprobe = importlib.util.module_from_spec(spec3)
+        spec3.loader.exec_module(mprobe)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mailbox.sqlite'
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE mail (seq INTEGER PRIMARY KEY, received_ms INTEGER, taken_ms INTEGER)')
+                db.execute('INSERT INTO mail (received_ms, taken_ms) VALUES (?, ?)', (1_000, 2_000))
+            self.assertEqual(mprobe.classify(path, 10_000_000), 'healthy')
+            with sqlite3.connect(path) as db:
+                db.execute('INSERT INTO mail (received_ms, taken_ms) VALUES (?, NULL)', (1_000,))
+            self.assertEqual(mprobe.classify(path, 10_000_000), 'mail_not_taken')
+            self.assertEqual(mprobe.classify(path, 200_000), 'healthy')
+            command = [sys.executable, str(ROOT / 'scripts' / 'mailbox_backlog_probe.py'), str(path)]
+            self.assertEqual(monitor.closed_probe(command, mprobe.SCHEMA, monitor.MAILBOX_STATES), 'mail_not_taken')
+
+
 if __name__ == '__main__':
     unittest.main()
