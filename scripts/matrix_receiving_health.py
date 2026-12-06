@@ -69,8 +69,50 @@ def roster_unavailable(status):
         return roster
     return None
 
+MAILBOX_WIRE_READ = {'dm.tribe.conversation/v1', 'dm.tribe.direct-conversation/v1'}
+
+
+def mailbox_application(status):
+    """Recognize a v4 membership/mailbox body: it has no legacy reader gate.
+
+    A v4 tribe application receives through its daimon@host mailbox, so the
+    runtime serves no per-channel reader gate and pins no relationship
+    authorities. Only that exact shape selects mailbox readiness; a v3 body
+    that lost its gate still reports a missing gate.
+    """
+    application = status.get('loaded_application')
+    return ('receiving' not in status
+            and status.get('schema') == 'dm.runtime.receiving-status/v1'
+            and status.get('inspection') == 'current-receiving'
+            and isinstance(application, dict)
+            and 'reader_gates' in application and application['reader_gates'] is None
+            and 'authorities' in application and application['authorities'] is None
+            and isinstance(application.get('tribe'), dict)
+            and application['tribe'].get('channel_id') == 'tribe')
+
+
+def mailbox_readiness_problem(status, server):
+    loaded = status['loaded_runtime']
+    if loaded['local_origin'] != server:
+        return 'matrix_runtime_binding_changed'
+    body = status['identity']['body']
+    if body.get('state') != 'running' or body.get('embodiment_id') != server['embodiment_id']:
+        return 'matrix_reader_authority_unavailable'
+    if status['manifest_hash'] not in status['authority_epoch']['accepted_manifest_hashes']:
+        return 'matrix_reader_authority_unavailable'
+    contract = loaded['qualified_startup']['reader']['contract']
+    if (not MAILBOX_WIRE_READ <= set(contract['wire_read'])
+            or 'membership-group/v1' not in contract['capabilities']):
+        return 'matrix_reader_authority_unavailable'
+    # Mail delivered but not taken is observed separately by the mailbox
+    # backlog probe; this adapter proves the authenticated live body.
+    return None
+
+
 def readiness_problem(status, server, required, now_ms):
     from daimon_matrix.identity import validity_contains, validate_validity
+    if mailbox_application(status):
+        return mailbox_readiness_problem(status, server)
     loaded = status['loaded_runtime']
     gate = status['receiving']['channels']['tribe']
     roster = status['receiving']['rosters']['tribe']
@@ -132,7 +174,10 @@ def retain_failure(config, diagnostic, error):
                 'loaded_runtime', 'local_origin', 'process_id', 'receiving', 'channels',
                 'tribe', 'rosters', 'readers', 'audience', 'required_authority_epochs',
                 'authority_epochs', 'schema', 'being_ref', 'embodiment_id', 'credential_id',
-                'validity', 'wire_read', 'not_before_ms', 'not_after_ms'}:
+                'validity', 'wire_read', 'not_before_ms', 'not_after_ms',
+                'identity', 'body', 'qualified_startup', 'reader', 'contract',
+                'capabilities', 'manifest_hash', 'authority_epoch',
+                'accepted_manifest_hashes'}:
             value['contract_field'] = error.args[0]
         if diagnostic.get('roster_error') in {'reader_roster_unavailable', 'reader_roster_invalid'}:
             value['roster_error'] = diagnostic['roster_error']
