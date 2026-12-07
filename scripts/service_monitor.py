@@ -149,8 +149,7 @@ def profile_renewal(command):
 
 
 GATEWAY_SUPERVISION_STATES = {
-    'healthy', 'observation_unreadable', 'gateway_supervision_stale',
-    'turn_circuit_open', 'original_silent',
+    'healthy', 'observation_unreadable', 'gateway_supervision_stale', 'original_silent',
 }
 
 
@@ -787,9 +786,8 @@ class Monitor:
             }.get(reason, 'daily memory review could not be verified') + '.'
         if target['kind'] == 'gateway_supervision':
             summary = target['id'] + ': ' + {
-                'healthy': 'every pending human message has a visible status and no topic is in a failure storm',
+                'healthy': 'every pending human message has a visible status',
                 'gateway_supervision_stale': 'the Gateway silence supervisor stopped reporting. The Gateway may be down or hung',
-                'turn_circuit_open': 'a topic failed repeatedly for the same cause. Automatic retries there are stopped while messages and status stay available',
                 'original_silent': 'a human message is waiting without a visible status',
             }.get(reason, 'the Gateway silence supervisor could not be read') + '.'
         if target['kind'] == 'profile_renewal':
@@ -820,7 +818,7 @@ class Monitor:
                          severity=severity, processing_state='open', summary=summary,
                          action=('Provider login must be renewed with the existing selected account when required. Verify authenticated native provider access after recovery. A running process or public health page is insufficient. Never replay failed messages or replace accounts automatically.'
                                  if target['kind'] == 'provider_auth' else
-                                 'Read the Gateway supervision projection and the open topic circuits (input circuit list on the owner socket). A circuit closes by itself when one turn in that topic completes; close it explicitly only after the failing cause is fixed. Never replay messages or turns.'
+                                 'Check that the Gateway process runs and answers its owner socket, then read its supervision projection and open topic circuits (input circuit list). Restart the Gateway only through daimon-deploy. Never replay messages or turns.'
                                  if target['kind'] == 'gateway_supervision' else
                                  'Read this body\'s profile renewal and admission renewal journal lines and its renewal state. Renewal is the body\'s own signed maintenance at its next supervised start: let its retry schedule run, or restart the body through its owning unit once the cause is fixed. Never copy or re-sign profiles from another body, and never replay messages or turns.'
                                  if target['kind'] == 'profile_renewal' else

@@ -4,7 +4,10 @@
 DaimonGateway writes an owner-only, text-free projection on every supervision
 pass (telecodex.gateway-supervision/v1). This probe runs from the Alerts
 observer, outside the Gateway process, so a Gateway that is down or hung is
-detected by the projection going stale. It prints only
+detected by the projection going stale, and a human message left without a
+visible status is reported. Failure storms are reported by the Gateway's own
+topic turn-failure incident; an open topic circuit alone raises nothing here,
+so a storm is never reported twice. It prints only
 {"schema": "dm.monitor.gateway-supervision/v1", "state": ...}. It sends
 nothing, starts nothing and never touches messages, turns or circuits.
 """
@@ -51,8 +54,6 @@ def classify(path, max_age, now):
         return 'observation_unreadable'
     if now - observed > max_age:
         return 'gateway_supervision_stale'
-    if circuits:
-        return 'turn_circuit_open'
     if silent:
         return 'original_silent'
     return 'healthy'

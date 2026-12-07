@@ -435,16 +435,18 @@ messages or turns.
 
 ### Gateway silence supervision
 
-DaimonGateway supervises every pending human message and stops a topic's
-automatic retries after three same-cause failures within 60 seconds. It writes
+DaimonGateway gives every pending human message a visible status and stops a
+topic's automatic retries after three same-cause failures within 60 seconds. It writes
 an owner-only, text-free projection on each pass. A `gateway_supervision`
 target reads it from outside the Gateway through
 `scripts/gateway_supervision_probe.py --projection <file>`, so the incident is
 also raised when the Gateway itself is down or hung (`gateway_supervision_stale`
-after 30 seconds without a pass). The other closed states are
-`turn_circuit_open` and `original_silent`. One target yields one incident: a
-storm adds no publications while its state is unchanged, and the incident
-resolves when the Gateway reports healthy again. The probe reads no message text
+after 30 seconds without a pass), or `original_silent` when a human message
+still has no visible status. A failure storm itself is reported by the
+Gateway's topic turn-failure incident, so an open circuit raises nothing here
+and a storm is never reported twice. One target yields one incident: it adds no
+publications while its state is unchanged, and resolves when the Gateway
+reports healthy again. The probe reads no message text
 and never changes a circuit, a message or a turn.
 
 Bodies and permits keep their own targets (`http_health`, `https_health_group`,

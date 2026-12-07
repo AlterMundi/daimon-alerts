@@ -1,10 +1,11 @@
 """Gateway silence supervision observed independently of the Gateway.
 
 Acceptance for the 2026-12-07 stability plan, P0 "detect silence and cut
-storms": a storm of 176 failures every two seconds yields one open incident
-that survives an observer restart, a hung or stopped Gateway is detected from
-its stale projection, and an unreachable body opens an incident on its first
-observation, inside the observer's 30-second cadence.
+storms" (observer side): a Gateway that stops reporting during a storm of 176
+observations two seconds apart is one incident across an observer restart, an
+open topic circuit alone raises nothing here (the Gateway's own turn-failure
+incident reports the storm), and an unreachable body opens an incident on its
+first observation, inside the observer's 30-second cadence.
 """
 import json
 import os
@@ -62,7 +63,7 @@ class Probe(unittest.TestCase):
             projection(path, now - 31)
             self.assertEqual(classify(path, 30, now), 'gateway_supervision_stale')
             projection(path, now, circuits=[dict(incident='x', topic=7, failures=176)])
-            self.assertEqual(classify(path, 30, now), 'turn_circuit_open')
+            self.assertEqual(classify(path, 30, now), 'healthy', 'the storm incident is the Gateway guard\'s')
             projection(path, now, silent=2)
             self.assertEqual(classify(path, 30, now), 'original_silent')
             projection(path, now, mode=0o644)
@@ -75,11 +76,11 @@ class Probe(unittest.TestCase):
         from io import StringIO
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'gateway-supervision.json'
-            projection(path, int(time.time()), circuits=[dict(incident='x')])
+            projection(path, int(time.time()), silent=1)
             output = StringIO()
             with redirect_stdout(output):
                 probe_main(['--projection', str(path)])
-            self.assertEqual(json.loads(output.getvalue()), dict(schema=SCHEMA, state='turn_circuit_open'))
+            self.assertEqual(json.loads(output.getvalue()), dict(schema=SCHEMA, state='original_silent'))
             output = StringIO()
             with redirect_stdout(output):
                 probe_main(['--projection', 'relative.json'])
@@ -87,14 +88,16 @@ class Probe(unittest.TestCase):
 
     def test_monitor_probe_requires_closed_state(self):
         with patch('service_monitor.subprocess.run') as run:
+            run.return_value.stdout = json.dumps(dict(schema=SCHEMA, state='original_silent'))
+            self.assertEqual(probe(gateway_target()), 'original_silent')
             run.return_value.stdout = json.dumps(dict(schema=SCHEMA, state='turn_circuit_open'))
-            self.assertEqual(probe(gateway_target()), 'turn_circuit_open')
-            run.return_value.stdout = json.dumps(dict(schema=SCHEMA, state='turn_circuit_open', topic=7))
+            self.assertEqual(probe(gateway_target()), 'observation_unreadable')
+            run.return_value.stdout = json.dumps(dict(schema=SCHEMA, state='original_silent', topic=7))
             self.assertEqual(probe(gateway_target()), 'observation_unreadable')
 
 
 class Incidents(unittest.TestCase):
-    def test_storm_of_176_failures_is_one_incident_across_observer_restart(self):
+    def test_gateway_stale_through_a_176_round_storm_is_one_incident_across_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory); sent = []
             config = configuration(path, [gateway_target()])
@@ -102,19 +105,19 @@ class Incidents(unittest.TestCase):
             monitor = Monitor(config, recording_client(sent))
             try:
                 for n in range(1, 91):
-                    # The Gateway reports the open circuit from the third failure on.
-                    monitor.tick(lambda _: 'healthy' if n < 3 else 'turn_circuit_open', now=2 * n)
+                    # The Gateway stops writing from the third round on.
+                    monitor.tick(lambda _: 'healthy' if n < 3 else 'gateway_supervision_stale', now=2 * n)
             finally:
                 monitor.close()
             monitor = Monitor(config, recording_client(sent))
             try:
                 for n in range(91, 177):
-                    monitor.tick(lambda _: 'turn_circuit_open', now=2 * n)
+                    monitor.tick(lambda _: 'gateway_supervision_stale', now=2 * n)
                 opened = [s for s in sent if s['processing_state'] == 'open']
                 self.assertEqual(len({s['incident_id'] for s in sent}), 1, 'single incident')
                 self.assertEqual(len(opened), 1, 'no repeated publication while unchanged')
-                self.assertEqual(opened[0]['source_at'], 6, 'opened at the third failure')
-                self.assertIn('failed repeatedly for the same cause', opened[0]['summary'])
+                self.assertEqual(opened[0]['source_at'], 6, 'opened at the first stale observation')
+                self.assertIn('stopped reporting', opened[0]['summary'])
                 self.assertIn('Never replay messages', opened[0]['action'])
                 monitor.tick(lambda _: 'healthy', now=400)
                 self.assertEqual(sent[-1]['processing_state'], 'resolved')
