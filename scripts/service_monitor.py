@@ -128,6 +128,26 @@ DMK_LIFECYCLE_STATES = {
 }
 
 
+PROFILE_RENEWAL_STATES = {
+    'healthy', 'observation_unreadable', 'renewal_failing', 'renewal_overdue',
+    'profiles_expired', 'admission_renew_exhausted', 'admission_renew_repeated',
+}
+
+
+def profile_renewal(command):
+    """Closed state of one body's own operator-profile renewal."""
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == 'dm.monitor.profile-renewal/v1'
+                and isinstance(value['state'], str) and value['state'] in PROFILE_RENEWAL_STATES):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
+
+
 def dmk_lifecycle(command):
     try:
         result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
@@ -143,6 +163,8 @@ def dmk_lifecycle(command):
 
 def probe(target):
     """Return only a closed health code; never expose response/tab/process data."""
+    if target['kind'] == 'profile_renewal':
+        return profile_renewal(target['command'])
     if target['kind'] == 'dmk_lifecycle':
         return dmk_lifecycle(target['command'])
     if target['kind'] == 'provider_auth':
@@ -315,7 +337,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'provider_login_required', 'provider_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', 'matrix_local_capability_expiring', 'matrix_listener_unavailable',
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | DMK_LIFECYCLE_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES
 
 
 class BindingChanged(ValueError):
@@ -334,14 +356,16 @@ class Monitor:
             identifier(config[k])
         targets = config['targets']
         dmk_checks = sum(t.get('kind') == 'dmk_lifecycle' for t in targets)
-        if (dmk_checks > 8 or not 1 <= len(targets) <= 16 + dmk_checks
+        profile_checks = sum(t.get('kind') == 'profile_renewal' for t in targets)
+        if (dmk_checks > 8 or profile_checks > 16
+                or not 1 <= len(targets) <= 16 + dmk_checks + profile_checks
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -736,8 +760,18 @@ class Monitor:
                 'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input. Memory review still needs verification',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
+        if target['kind'] == 'profile_renewal':
+            summary = target['id'] + ': ' + {
+                'healthy': 'operator profiles are current',
+                'renewal_failing': 'operator profile renewal is failing. The body retries with backoff while its current profiles stay valid',
+                'renewal_overdue': 'operator profiles entered their renewal window more than a day ago and are not renewed yet',
+                'profiles_expired': 'an operator profile has expired',
+                'admission_renew_exhausted': 'admission renewal ran out of retries and the body restarted once in the last hour',
+                'admission_renew_repeated': 'admission renewal ran out of retries and the body restarted more than once in the last hour',
+            }.get(reason, 'operator profile renewal could not be observed') + '.'
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
-                                            'dmk_review_no_eligible_input', 'dmk_review_cycle_limited') else 'error'
+                                            'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
+                                            'admission_renew_exhausted') else 'error'
         if prior and prior['processing_state'] == 'open':
             if active and prior['summary'] == summary:
                 return
@@ -754,6 +788,8 @@ class Monitor:
                          severity=severity, processing_state='open', summary=summary,
                          action=('Provider login must be renewed with the existing selected account when required. Verify authenticated native provider access after recovery. A running process or public health page is insufficient. Never replay failed messages or replace accounts automatically.'
                                  if target['kind'] == 'provider_auth' else
+                                 'Read this body\'s profile renewal and admission renewal journal lines and its renewal state. Renewal is the body\'s own signed maintenance at its next supervised start: let its retry schedule run, or restart the body through its owning unit once the cause is fixed. Never copy or re-sign profiles from another body, and never replay messages or turns.'
+                                 if target['kind'] == 'profile_renewal' else
                                  'Verify the selected conversation capture, daily review, memory retrieval and backup on this body.'
                                  if target['kind'] == 'dmk_lifecycle' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
@@ -826,7 +862,7 @@ class Monitor:
                 return 'observation_unreadable', None
         def observations():
             nonlocal available
-            remote_kinds = {'incus_native', 'dmk_lifecycle'}
+            remote_kinds = {'incus_native', 'dmk_lifecycle', 'profile_renewal'}
             remote = [target for target in targets if target['kind'] in remote_kinds]
             for target in targets:
                 if target['kind'] not in remote_kinds:
