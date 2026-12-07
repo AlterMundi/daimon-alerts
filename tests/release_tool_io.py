@@ -1,0 +1,91 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+sys.path.insert(0, str(Path(__file__).parents[1]/'scripts'))
+import alerts_release
+
+
+def run(*args):
+    return alerts_release.main([str(a) for a in args])
+
+
+class Releases(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.repo, self.releases = root/'repo', root/'releases'
+        (self.repo/'scripts').mkdir(parents=True)
+        git = lambda *a: subprocess.run(['git', '-C', str(self.repo), *a], check=True, capture_output=True)
+        self.git = git
+        git('init', '-q', '-b', 'main')
+        git('config', 'user.name', 'Fictional'); git('config', 'user.email', 'fictional@example.invalid')
+        for n in (1, 2, 3):
+            (self.repo/'scripts'/'service_monitor.py').write_text(f'VERSION = {n}\n')
+            git('add', '-A'); git('commit', '-q', '-m', f'v{n}'); git('tag', f'alerts-2026.12.07.{n}')
+        git('checkout', '-q', '-b', 'side')
+        (self.repo/'scripts'/'service_monitor.py').write_text('VERSION = "side"\n')
+        git('commit', '-q', '-am', 'side'); git('tag', 'alerts-2026.12.07.9')
+        git('checkout', '-q', 'main')
+
+    def tearDown(self):
+        for p in self.releases.rglob('*'):
+            p.chmod(0o700)
+        self.tmp.cleanup()
+
+    def build(self, n):
+        run('--releases', self.releases, 'build', f'alerts-2026.12.07.{n}', '--repo', self.repo, '--branch', 'main')
+
+    def current(self):
+        return (self.releases/'current'/'scripts'/'service_monitor.py').read_text()
+
+    def test_build_select_rollback_and_gc_keep_current_and_previous(self):
+        for n in (1, 2, 3):
+            self.build(n)
+            run('--releases', self.releases, 'select', f'alerts-2026.12.07.{n}')
+        self.assertEqual(self.current(), 'VERSION = 3\n')
+        self.assertEqual((self.releases/'previous').resolve().name, 'alerts-2026.12.07.2')
+        meta = json.loads((self.releases/'current'/'release.json').read_text())
+        self.assertEqual(meta['commit'], self.git('rev-parse', 'alerts-2026.12.07.3').stdout.decode().strip())
+        run('--releases', self.releases, 'gc')
+        self.assertFalse((self.releases/'alerts-2026.12.07.1').exists())
+        self.assertTrue((self.releases/'retired'/'alerts-2026.12.07.1.release.json').exists())
+        run('--releases', self.releases, 'rollback')
+        self.assertEqual(self.current(), 'VERSION = 2\n')
+        self.assertEqual((self.releases/'previous').resolve().name, 'alerts-2026.12.07.3')
+
+    def test_only_main_tags_and_immutable_releases(self):
+        with self.assertRaises(SystemExit):
+            self.build(9)
+        with self.assertRaises(SystemExit):
+            run('--releases', self.releases, 'build', 'v1', '--repo', self.repo)
+        self.build(1)
+        with self.assertRaises(SystemExit):
+            self.build(1)
+        target = self.releases/'alerts-2026.12.07.1'/'scripts'/'service_monitor.py'
+        target.chmod(0o600); target.write_text('edited\n')
+        with self.assertRaises(SystemExit):
+            run('--releases', self.releases, 'select', 'alerts-2026.12.07.1')
+        self.assertFalse((self.releases/'current').exists())
+
+    def test_failed_unit_check_restores_the_previous_release(self):
+        self.build(1); self.build(2)
+        run('--releases', self.releases, 'select', 'alerts-2026.12.07.1')
+        calls = []
+        def unit(name, timeout):
+            calls.append(self.current())
+            return (self.current() == 'VERSION = 1\n'), {'Result': 'exit-code'}
+        with patch('alerts_release.unit_run', side_effect=unit):
+            with self.assertRaises(SystemExit):
+                run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'monitor.service')
+        self.assertEqual(self.current(), 'VERSION = 1\n')
+        self.assertEqual(calls, ['VERSION = 2\n', 'VERSION = 1\n'])
+        last = json.loads((self.releases/'history.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(last['outcome'], 'rolled_back')
+
+
+if __name__ == '__main__':
+    unittest.main()

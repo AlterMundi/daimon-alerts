@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
 from client import Unavailable
-from service_monitor import Monitor, probe, relocate_monitor, binding_digest, matrix_receiving, extend_monitor
+from service_monitor import Monitor, probe, relocate_monitor, binding_digest, matrix_receiving, extend_monitor, refresh_code_monitor
 
 
 def configuration(path):
@@ -794,6 +794,60 @@ class Durable(unittest.TestCase):
         count=len(self.sent)
         self.assertTrue(relocate_monitor(cfg,new,self.client)['already_relocated'])
         self.assertEqual(len(self.sent),count)
+
+    def test_code_refresh_moves_adapter_scripts_and_keeps_every_observation(self):
+        old_root, new_root = self.directory/'release-a', self.directory/'release-b'
+        for root in (old_root, new_root):
+            root.mkdir()
+            (root/'profile_renewal_probe.py').write_text('# adapter\n')
+        renewal = dict(id='renewal', resource_ref='body', kind='profile_renewal',
+                       command=['/usr/bin/python3', '-B', str(old_root/'profile_renewal_probe.py'), '--body', 'one'])
+        cfg = dict(self.config, targets=[renewal, *self.config['targets']])
+        monitor = Monitor(cfg, self.client)
+        monitor.tick(lambda _: 'renewal_failing', now=10)
+        with monitor.db:
+            monitor.db.execute('INSERT INTO runtime_counters VALUES(?,?)', ('renewal', '{"n":3}'))
+        before = {t: monitor.db.execute('SELECT * FROM '+t+' ORDER BY 1').fetchall()
+                  for t in ('incidents', 'runtime_counters')}
+        monitor.close()
+        sent = len(self.sent)
+        moved = dict(renewal, command=[*renewal['command'][:2], str(new_root/'profile_renewal_probe.py'), '--body', 'one'])
+        new = dict(cfg, targets=[moved, cfg['targets'][1]])
+        result = refresh_code_monitor(cfg, new, self.client)
+        self.assertEqual(result, dict(refreshed_code=['renewal'], receiving_health_verified=False, incidents_changed=False))
+        self.assertEqual(len(self.sent), sent, 'no publication on a code refresh')
+        monitor = Monitor(new, self.client)
+        try:
+            self.assertEqual({t: monitor.db.execute('SELECT * FROM '+t+' ORDER BY 1').fetchall()
+                              for t in ('incidents', 'runtime_counters')}, before)
+            monitor.tick(lambda _: 'renewal_failing', now=20)
+            self.assertEqual(len({v['incident_id'] for v in self.sent if v['resource_ref'] == 'body'}), 1,
+                             'same incident continues')
+        finally:
+            monitor.close()
+        self.assertTrue(refresh_code_monitor(cfg, new, self.client)['already_refreshed'])
+
+    def test_code_refresh_refuses_anything_but_installed_adapter_paths(self):
+        root = self.directory/'release'
+        root.mkdir(); (root/'probe.py').write_text('# adapter\n')
+        renewal = dict(id='renewal', resource_ref='body', kind='profile_renewal',
+                       command=['/usr/bin/python3', str(root/'probe.py'), '--body', 'one'])
+        cfg = dict(self.config, targets=[renewal])
+        Monitor(cfg, self.client).close()
+        for command in (['/usr/bin/python3', str(root/'probe.py'), '--body', 'two'],
+                        ['/usr/bin/python3', str(root/'missing.py'), '--body', 'one'],
+                        ['/usr/bin/python3', str(self.directory/'absent'/'probe.py'), '--body', 'one'],
+                        ['/usr/bin/python3', 'probe.py', '--body', 'one'],
+                        ['/usr/bin/python3', str(root/'probe.py'), '--body']):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                refresh_code_monitor(cfg, dict(cfg, targets=[dict(renewal, command=command)]), self.client)
+        with self.assertRaises(ValueError):
+            refresh_code_monitor(cfg, dict(cfg, targets=[dict(renewal, resource_ref='other')]), self.client)
+        with self.assertRaises(ValueError):
+            refresh_code_monitor(cfg, dict(cfg, producer_id='other'), self.client)
+        monitor = Monitor(cfg, self.client)
+        self.assertEqual(monitor.db.execute('SELECT value FROM binding').fetchone()[0], binding_digest(cfg))
+        monitor.close()
 
     def test_relocation_replays_exact_uncertain_resolution_before_binding_switch(self):
         monitor=Monitor(self.config,self.client)

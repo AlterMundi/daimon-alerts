@@ -479,6 +479,9 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES | ATTENTION_STATES | MAILBOX_STATES
 
 
+CODE_FIELDS = {'command', 'receiving_command'}
+
+
 class BindingChanged(ValueError):
     pass
 
@@ -656,6 +659,52 @@ class Monitor:
             self.db.execute('UPDATE binding SET value=?', (selected,))
         self.config = replacement
         return dict(added_targets=sorted(new.keys()-old.keys()), receiving_health_verified=False)
+
+    def refresh_code(self, replacement):
+        """Select the same adapters from another installed code root.
+
+        Only absolute adapter script paths inside `command`/`receiving_command`
+        may change, each to an existing regular file with the same name. Targets,
+        identities, incidents, counters and authority stay byte-for-byte; the
+        next ordinary observation owns any state change.
+        """
+        self.validate(replacement)
+        if {k:v for k,v in self.config.items() if k != 'targets'} != {
+                k:v for k,v in replacement.items() if k != 'targets'}:
+            raise ValueError('code refresh changes adapter paths only, never authority or journal')
+        old = {t['id']:t for t in self.config['targets']}
+        new = {t['id']:t for t in replacement['targets']}
+        if old.keys() != new.keys() or [t['id'] for t in self.config['targets']] != [
+                t['id'] for t in replacement['targets']]:
+            raise ValueError('code refresh preserves the exact target selection')
+        changed = [k for k in old if old[k] != new[k]]
+        if not changed:
+            raise ValueError('explicit changed code root required')
+        for key in changed:
+            before, after = old[key], new[key]
+            if before.keys() != after.keys() or any(
+                    before[f] != after[f] for f in before if f not in CODE_FIELDS):
+                raise ValueError('code refresh changes only adapter commands')
+            for field in CODE_FIELDS & before.keys():
+                if len(before[field]) != len(after[field]):
+                    raise ValueError('code refresh preserves adapter arguments')
+                for a, b in zip(before[field], after[field]):
+                    if a == b:
+                        continue
+                    pa, pb = Path(a), Path(b)
+                    if (not pa.is_absolute() or not pb.is_absolute() or pa.suffix != '.py'
+                            or pa.name != pb.name or not pb.is_file()):
+                        raise ValueError('code refresh moves only installed adapter scripts')
+        prior, selected = binding_digest(self.config), binding_digest(replacement)
+        with self.db:
+            self.db.execute('CREATE TABLE IF NOT EXISTS relocations(seq INTEGER PRIMARY KEY, prior TEXT, selected TEXT, content TEXT)')
+            self.db.execute('INSERT INTO relocations(prior,selected,content) VALUES(?,?,?)',
+                (prior, selected, json.dumps(dict(code_only=True, previous_targets=[old[k] for k in changed],
+                                                  receiving_targets=[new[k] for k in changed]), sort_keys=True)))
+            self.db.execute('DELETE FROM relocations WHERE seq NOT IN (SELECT seq FROM relocations ORDER BY seq DESC LIMIT 32)')
+            self.db.execute('UPDATE binding SET value=? WHERE value=?', (selected, prior))
+        self.config = replacement
+        return dict(refreshed_code=changed, receiving_health_verified=False, incidents_changed=False)
 
     def relocate(self, replacement, now=None, *, reader_only=False):
         """Reconcile an explicit physical move, preserving exact pending revisions."""
@@ -1282,6 +1331,26 @@ def enrollments(target):
     return targets
 
 
+def refresh_code_monitor(config, replacement, client=None):
+    """Resume the same code-root refresh after an applied switch or lost reply."""
+    monitor = None
+    try:
+        try:
+            monitor = Monitor(config, client)
+        except BindingChanged:
+            monitor = Monitor(replacement, client)
+            table = monitor.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='relocations'").fetchone()
+            row = monitor.db.execute('SELECT prior,selected,content FROM relocations ORDER BY seq DESC LIMIT 1').fetchone() if table else None
+            if (row is None or row[:2] != (binding_digest(config), binding_digest(replacement))
+                    or not json.loads(row[2]).get('code_only', False)):
+                raise ValueError('retained code refresh receipt required')
+            return dict(already_refreshed=True, receiving_health_verified=False)
+        return monitor.refresh_code(replacement)
+    finally:
+        if monitor:
+            monitor.close()
+
+
 def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=False):
     """Resume the same move after an acknowledged binding switch or lost reply."""
     if {k:v for k,v in config.items() if k != 'targets'} != {
@@ -1337,6 +1406,8 @@ def main():
                         help='Explicitly reconcile changed physical targets, preserving the existing journal and authority')
     action.add_argument('--refresh-reader-to', type=Path, metavar='PRIVATE_CONFIG',
                         help='Select a healthy replacement Matrix health adapter without retiring its incident')
+    action.add_argument('--refresh-code-to', type=Path, metavar='PRIVATE_CONFIG',
+                        help='Select the same adapters from another installed release, preserving every observation')
     action.add_argument('--retire-remote',metavar='NAME',
                         help='Retire one remote availability record, preserving exact pending publications')
     action.add_argument('--extend-to', type=Path, metavar='PRIVATE_CONFIG',
@@ -1348,6 +1419,9 @@ def main():
         config = json.loads(private_text(args.config))
         if args.refresh_reader_to:
             print(json.dumps(relocate_monitor(config, json.loads(private_text(args.refresh_reader_to)),reader_only=True)))
+            return 0
+        if args.refresh_code_to:
+            print(json.dumps(refresh_code_monitor(config, json.loads(private_text(args.refresh_code_to)))))
             return 0
         if args.extend_to:
             print(json.dumps(extend_monitor(config, json.loads(private_text(args.extend_to)))))
