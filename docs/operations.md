@@ -244,6 +244,27 @@ service, preserve current DB/WAL/SHM, verify the selected snapshot, restore with
 owner-only permissions, start, and inspect known incidents/uncertain attempts.
 Reconcile later external sends before any action. Producer journals stay intact.
 
+Releases come only from `alerts-YYYY.MM.DD.N` tags on main. `scripts/alerts_release.py`
+builds one immutable directory per tag under the operator releases root (the
+tag's `scripts/`, optionally the core executable built from the same tag with
+`--cargo`, and `release.json` with the commit and every file's SHA256), then
+`select` moves `current` (keeping `previous`) under a release lock. Each
+`--check-unit` runs once (a finite observer) or is restarted (the core) after the
+switch; a failed check restores the previous release. `rollback` swaps back,
+`gc` keeps only current and previous (their release.json stays in `retired/`),
+`status` reports the tags and whether their files still match. Units and
+observer targets name paths under `current/`, so a release switch never changes
+an observer binding. Release directories are never edited; a fix is a new tag.
+
+Moving an installed observer onto that layout changes its adapter paths once.
+`service_monitor.py --refresh-code-to NEW_CONFIG` accepts only that change: the
+same targets in the same order, where each changed `command`/`receiving_command`
+differs only in absolute adapter script paths with the same file name that exist
+in the new root. Incidents, counters and authority stay byte-for-byte, nothing is
+published, and the retained `code_only` relocation receipt lets a lost reply be
+resumed. Stop the observer's timer while switching and select the new config in
+the unit in the same step.
+
 Code rollback selects the previous pinned release and restarts only Alerts and/or
 its observer. Never restore old state merely to roll software back. Migration
 v1 is transactional; a future unsupported version refuses startup. Take an online
