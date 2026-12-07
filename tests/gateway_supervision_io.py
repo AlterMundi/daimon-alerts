@@ -113,9 +113,15 @@ class Incidents(unittest.TestCase):
             try:
                 for n in range(91, 177):
                     monitor.tick(lambda _: 'gateway_supervision_stale', now=2 * n)
-                opened = [s for s in sent if s['processing_state'] == 'open']
+                opened = [s for s in sent if s['processing_state'] == 'open' and s['revision'] == 1]
+                renewals = [s for s in sent if s['processing_state'] == 'open' and s['revision'] > 1]
                 self.assertEqual(len({s['incident_id'] for s in sent}), 1, 'single incident')
-                self.assertEqual(len(opened), 1, 'no repeated publication while unchanged')
+                self.assertEqual(len(opened), 1, 'one first notice while unchanged')
+                # An unchanged open condition is only renewed (at most once a
+                # minute) as a later revision of the same incident.
+                self.assertTrue(all(s['summary'] == opened[0]['summary'] for s in renewals))
+                self.assertTrue(all(b['updated_at'] - a['updated_at'] >= 60
+                                    for a, b in zip([opened[0], *renewals], renewals)))
                 self.assertEqual(opened[0]['source_at'], 6, 'opened at the first stale observation')
                 self.assertIn('stopped reporting', opened[0]['summary'])
                 self.assertIn('Never replay messages', opened[0]['action'])
