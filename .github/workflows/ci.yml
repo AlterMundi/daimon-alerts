@@ -57,6 +57,7 @@ jobs:
       - run: python tests/owner_repair_io.py
       - run: python tests/service_monitor_io.py
       - run: python tests/profile_renewal_io.py
+      - run: python tests/gateway_supervision_io.py
       - run: python tests/embedding_observation.py
       - run: python tests/provider_auth_io.py
       - run: python tests/runtime_health_io.py

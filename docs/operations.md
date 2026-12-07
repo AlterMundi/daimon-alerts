@@ -432,6 +432,26 @@ maintenance: recovery lets its retry schedule run, or restarts it through its
 owning unit. Never copy or re-sign another body's profiles, and never replay
 messages or turns.
 
+
+### Gateway silence supervision
+
+DaimonGateway supervises every pending human message and stops a topic's
+automatic retries after three same-cause failures within 60 seconds. It writes
+an owner-only, text-free projection on each pass. A `gateway_supervision`
+target reads it from outside the Gateway through
+`scripts/gateway_supervision_probe.py --projection <file>`, so the incident is
+also raised when the Gateway itself is down or hung (`gateway_supervision_stale`
+after 30 seconds without a pass). The other closed states are
+`turn_circuit_open` and `original_silent`. One target yields one incident: a
+storm adds no publications while its state is unchanged, and the incident
+resolves when the Gateway reports healthy again. The probe reads no message text
+and never changes a circuit, a message or a turn.
+
+Bodies and permits keep their own targets (`http_health`, `https_health_group`,
+`profile_renewal`): each opens its incident on the first failed observation,
+so with the 30-second observer timer an unreachable body is reported within a
+minute.
+
 ### Change a daily DMK observation time
 
 After selecting the worker's intended calendar, prepare a private observer

@@ -148,6 +148,26 @@ def profile_renewal(command):
     return 'observation_unreadable'
 
 
+GATEWAY_SUPERVISION_STATES = {
+    'healthy', 'observation_unreadable', 'gateway_supervision_stale',
+    'turn_circuit_open', 'original_silent',
+}
+
+
+def gateway_supervision(command):
+    """Closed state of a Gateway's silence supervisor, read without the Gateway."""
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == 'dm.monitor.gateway-supervision/v1'
+                and isinstance(value['state'], str) and value['state'] in GATEWAY_SUPERVISION_STATES):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
+
+
 def dmk_lifecycle(command):
     try:
         result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
@@ -165,6 +185,8 @@ def probe(target):
     """Return only a closed health code; never expose response/tab/process data."""
     if target['kind'] == 'profile_renewal':
         return profile_renewal(target['command'])
+    if target['kind'] == 'gateway_supervision':
+        return gateway_supervision(target['command'])
     if target['kind'] == 'dmk_lifecycle':
         return dmk_lifecycle(target['command'])
     if target['kind'] == 'provider_auth':
@@ -337,7 +359,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'provider_login_required', 'provider_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', 'matrix_local_capability_expiring', 'matrix_listener_unavailable',
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES
 
 
 class BindingChanged(ValueError):
@@ -357,15 +379,18 @@ class Monitor:
         targets = config['targets']
         dmk_checks = sum(t.get('kind') == 'dmk_lifecycle' for t in targets)
         profile_checks = sum(t.get('kind') == 'profile_renewal' for t in targets)
+        gateway_checks = sum(t.get('kind') == 'gateway_supervision' for t in targets)
+        if gateway_checks > 4:
+            raise ValueError('at most four Gateway supervision checks per observer')
         if (dmk_checks > 8 or profile_checks > 16
-                or not 1 <= len(targets) <= 16 + dmk_checks + profile_checks
+                or not 1 <= len(targets) <= 16 + gateway_checks + dmk_checks + profile_checks
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -760,6 +785,13 @@ class Monitor:
                 'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input. Memory review still needs verification',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
+        if target['kind'] == 'gateway_supervision':
+            summary = target['id'] + ': ' + {
+                'healthy': 'every pending human message has a visible status and no topic is in a failure storm',
+                'gateway_supervision_stale': 'the Gateway silence supervisor stopped reporting. The Gateway may be down or hung',
+                'turn_circuit_open': 'a topic failed repeatedly for the same cause. Automatic retries there are stopped while messages and status stay available',
+                'original_silent': 'a human message is waiting without a visible status',
+            }.get(reason, 'the Gateway silence supervisor could not be read') + '.'
         if target['kind'] == 'profile_renewal':
             summary = target['id'] + ': ' + {
                 'healthy': 'operator profiles are current',
@@ -788,6 +820,8 @@ class Monitor:
                          severity=severity, processing_state='open', summary=summary,
                          action=('Provider login must be renewed with the existing selected account when required. Verify authenticated native provider access after recovery. A running process or public health page is insufficient. Never replay failed messages or replace accounts automatically.'
                                  if target['kind'] == 'provider_auth' else
+                                 'Read the Gateway supervision projection and the open topic circuits (input circuit list on the owner socket). A circuit closes by itself when one turn in that topic completes; close it explicitly only after the failing cause is fixed. Never replay messages or turns.'
+                                 if target['kind'] == 'gateway_supervision' else
                                  'Read this body\'s profile renewal and admission renewal journal lines and its renewal state. Renewal is the body\'s own signed maintenance at its next supervised start: let its retry schedule run, or restart the body through its owning unit once the cause is fixed. Never copy or re-sign profiles from another body, and never replay messages or turns.'
                                  if target['kind'] == 'profile_renewal' else
                                  'Verify the selected conversation capture, daily review, memory retrieval and backup on this body.'
