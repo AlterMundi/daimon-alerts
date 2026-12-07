@@ -1006,6 +1006,14 @@ class Monitor:
             if len(unavailable) > 2:
                 homes += f' and {len(unavailable)-2} more'
             summary = f'Conversation access unavailable on {homes}.'
+        elif target['kind'] == 'conversation_access' and prior:
+            prefix = 'Conversation access unavailable on '
+            previous = prior['summary']
+            if previous.startswith(prefix):
+                if reason == 'healthy':
+                    summary = 'Conversation access restored on ' + previous.removeprefix(prefix)
+                elif reason == 'observation_unreadable':
+                    summary = previous
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
                                             'admission_renew_exhausted') else 'error'
