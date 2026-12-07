@@ -58,6 +58,8 @@ jobs:
       - run: python tests/service_monitor_io.py
       - run: python tests/profile_renewal_io.py
       - run: python tests/gateway_supervision_io.py
+      - run: python tests/attention_heartbeat_io.py
+      - run: python tests/matrix_mailbox_health_io.py
       - run: python tests/embedding_observation.py
       - run: python tests/provider_auth_io.py
       - run: python tests/runtime_health_io.py

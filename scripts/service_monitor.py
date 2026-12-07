@@ -42,6 +42,16 @@ def read_json(url, payload=None):
     return json.loads(raw)
 
 
+MATRIX_RECEIVING_STATES = {
+    'matrix_local_capability_expiring', 'matrix_listener_unavailable',
+    'matrix_probe_contended', 'matrix_roster_contended', 'matrix_roster_invalid',
+    'matrix_roster_unavailable', 'matrix_status_socket_missing',
+    'matrix_gate_not_selected', 'matrix_runtime_binding_changed',
+    'matrix_reader_coverage_incomplete', 'matrix_reader_authority_unavailable',
+    'matrix_status_socket_refused', 'matrix_status_socket_timeout',
+}
+
+
 def matrix_receiving(command):
     # The operator-selected adapter authenticates the current application,
     # not merely its systemd process. It returns no speech or private state.
@@ -53,7 +63,7 @@ def matrix_receiving(command):
         value = json.loads(result.stdout)
         if (set(value) == {'schema', 'state'}
                 and value['schema'] == 'dm.monitor.matrix-receiving/v2'
-                and value['state'] in {'matrix_local_capability_expiring', 'matrix_listener_unavailable'}):
+                and value['state'] in MATRIX_RECEIVING_STATES):
             return value['state']
         if (set(value) != {'schema', 'ready'}
                 or value['schema'] != 'dm.monitor.matrix-receiving/v1'
@@ -167,6 +177,28 @@ def gateway_supervision(command):
     return 'observation_unreadable'
 
 
+ATTENTION_STATES = {'healthy', 'observation_unreadable', 'attention_stopped', 'attention_stale'}
+MAILBOX_STATES = {'healthy', 'observation_unreadable', 'mail_not_taken'}
+
+
+def closed_probe(command, schema, states):
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == schema and isinstance(value['state'], str)
+                and value['state'] in states):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
+
+
+def attention_heartbeat(command):
+    """Closed state of a Gateway's automatic attention (heartbeat) loop."""
+    return closed_probe(command, 'dm.monitor.attention-heartbeat/v1', ATTENTION_STATES)
+
+
 def dmk_lifecycle(command):
     try:
         result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
@@ -180,6 +212,76 @@ def dmk_lifecycle(command):
     return 'observation_unreadable'
 
 
+CONVERSATION_ACCESS_STATES = {
+    'ready', 'receiver_binding_changed', 'alerts_binding_changed',
+    'unexpected_access_response', 'unexpected_entry_response', 'transport_unavailable',
+}
+
+
+def conversation_access(target):
+    """Read the owning App probe's closed, fixed-roster observation."""
+    target.pop('_conversation_receivers', None)
+    try:
+        command = target['command']
+        result = subprocess.run(command, capture_output=True, timeout=16, text=True)
+        if result.returncode not in (0, 1) or len(result.stdout) > 4096:
+            return 'observation_unreadable'
+        value = json.loads(result.stdout)
+        if (set(value) != {'schema', 'scope', 'receivers'}
+                or value['schema'] != 'daimonapp.conversation-access-observation/v1'
+                or value['scope'] != 'anonymous_public_entry'
+                or not isinstance(value['receivers'], list)):
+            return 'observation_unreadable'
+        rows = value['receivers']
+        if ([row.get('origin') for row in rows] != command[2:]
+                or any(row.get('state') not in CONVERSATION_ACCESS_STATES for row in rows)):
+            return 'observation_unreadable'
+        states = {row['state'] for row in rows}
+        ready = states == {'ready'}
+        if ready != (result.returncode == 0):
+            return 'observation_unreadable'
+        target['_conversation_receivers'] = [
+            {'id': urllib.parse.urlsplit(row['origin']).hostname.removesuffix('.dmn.homes'),
+             'state': row['state']}
+            for row in rows
+        ]
+        if ready:
+            return 'healthy'
+        if states & {'receiver_binding_changed', 'alerts_binding_changed'}:
+            return 'conversation_access_needs_requalification'
+        return 'conversation_entry_unavailable'
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+        return 'observation_unreadable'
+
+
+# Bound startup by the original active exit, not by the last failed probe.
+# The observer still requires the authenticated reader for a healthy result.
+MATRIX_RESTART_GRACE_SECONDS = 75
+MATRIX_RESTART_TRANSIENT_STATES = {
+    'unit_inactive', 'matrix_status_socket_missing', 'matrix_status_socket_refused',
+}
+
+
+def matrix_restart_pending(properties, reason, now):
+    if (reason not in MATRIX_RESTART_TRANSIENT_STATES
+            or properties.get('ActiveState') not in ('deactivating', 'inactive', 'activating', 'active')
+            or properties.get('Result') != 'success'
+            or properties.get('NRestarts') != '0'):
+        return False
+    try:
+        exited = int(properties.get('ActiveExitTimestampMonotonic', '0'))
+        age = now - exited / 1_000_000
+        if exited <= 0 or not 0 <= age < MATRIX_RESTART_GRACE_SECONDS:
+            return False
+        # A previous long-running generation must have actually exited. A
+        # single incomplete start on boot has no grace.
+        if properties['ActiveState'] == 'active':
+            return int(properties.get('ActiveEnterTimestampMonotonic', '0')) > exited
+        return True
+    except ValueError:
+        return False
+
+
 def probe(target):
     """Return only a closed health code; never expose response/tab/process data."""
     if target['kind'] == 'profile_renewal':
@@ -188,6 +290,12 @@ def probe(target):
         return gateway_supervision(target['command'])
     if target['kind'] == 'dmk_lifecycle':
         return dmk_lifecycle(target['command'])
+    if target['kind'] == 'conversation_access':
+        return conversation_access(target)
+    if target['kind'] == 'attention_heartbeat':
+        return attention_heartbeat(target['command'])
+    if target['kind'] == 'mailbox_backlog':
+        return closed_probe(target['command'], 'dm.monitor.mailbox-backlog/v1', MAILBOX_STATES)
     if target['kind'] == 'provider_auth':
         try:
             result = subprocess.run(target['command'], capture_output=True,
@@ -298,14 +406,23 @@ def probe(target):
             return 'observation_unreadable'
     if target['kind'] == 'unit':
         command = ['systemctl'] + (['--user'] if target.get('scope', 'user') == 'user' else [])
-        command += ['show', target['unit'], '--property=LoadState,ActiveState']
+        reader = target.get('receiving_command')
+        fields = 'LoadState,ActiveState'
+        if reader:
+            fields += ',Result,NRestarts,ActiveExitTimestampMonotonic,ActiveEnterTimestampMonotonic'
+        command += ['show', target['unit'], '--property=' + fields]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=3)
             props = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-            if (result.returncode != 0 or props.get('LoadState') != 'loaded'
-                    or props.get('ActiveState') != 'active'):
-                return 'unit_inactive'
-            return matrix_receiving(target['receiving_command']) if 'receiving_command' in target else 'healthy'
+            if result.returncode != 0 or props.get('LoadState') != 'loaded':
+                return 'observation_unreadable' if reader else 'unit_inactive'
+            if props.get('ActiveState') == 'active':
+                reason = matrix_receiving(reader) if reader else 'healthy'
+            else:
+                reason = 'unit_inactive'
+            if reader and matrix_restart_pending(props, reason, time.monotonic()):
+                target['_matrix_restart_pending'] = True
+            return reason
         except (OSError, subprocess.TimeoutExpired):
             return 'observation_unreadable'
     # An explicitly stopped on-demand browser is available to start, not healthy
@@ -356,9 +473,10 @@ def probe(target):
 REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observation_unreadable', 'daemon_unavailable',
            'scheduled_check_failed',
            'provider_login_required', 'provider_unavailable',
+           'conversation_access_needs_requalification', 'conversation_entry_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
-           'matrix_reader_unavailable', 'matrix_local_capability_expiring', 'matrix_listener_unavailable',
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES
+           'matrix_reader_unavailable', *MATRIX_RECEIVING_STATES,
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES | ATTENTION_STATES | MAILBOX_STATES
 
 
 class BindingChanged(ValueError):
@@ -376,26 +494,39 @@ class Monitor:
         for k in ('producer_id', 'observer_id', 'receiving_scope'):
             identifier(config[k])
         targets = config['targets']
+        app_checks = sum(t.get('kind') == 'conversation_access' for t in targets)
         dmk_checks = sum(t.get('kind') == 'dmk_lifecycle' for t in targets)
         profile_checks = sum(t.get('kind') == 'profile_renewal' for t in targets)
         gateway_checks = sum(t.get('kind') == 'gateway_supervision' for t in targets)
         if gateway_checks > 4:
             raise ValueError('at most four Gateway supervision checks per observer')
-        if (dmk_checks > 8 or profile_checks > 16
-                or not 1 <= len(targets) <= 16 + gateway_checks + dmk_checks + profile_checks
+        attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
+        if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
+                or not 1 <= len(targets) <= 16 + gateway_checks + app_checks + dmk_checks + attention_checks + profile_checks
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision',
+                                  'attention_heartbeat', 'mailbox_backlog'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
                         or any(not isinstance(arg, str) or not arg or len(arg) > 4096 for arg in command)
                         or not Path(command[0]).is_absolute()):
                     raise ValueError('explicit bounded health adapter required')
+            elif target['kind'] == 'conversation_access':
+                command = target.get('command')
+                if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
+                        or not isinstance(command, list) or not 3 <= len(command) <= 10
+                        or any(not isinstance(arg, str) or not arg or len(arg) > 2048 for arg in command)
+                        or not Path(command[0]).is_absolute() or not Path(command[1]).is_absolute()
+                        or len(set(command[2:])) != len(command[2:])
+                        or any(not re.fullmatch(r'https://[a-z0-9-]{1,63}\.dmn\.homes', origin)
+                               for origin in command[2:])):
+                    raise ValueError('select one owning Conversation access probe and fixed Home roster')
             elif target['kind'] in ('webbridge', 'http_health'):
                 local_url(target['base_url'])
             elif target['kind']=='https_health_group':
@@ -694,6 +825,17 @@ class Monitor:
             with self.db:
                 self.db.execute('DELETE FROM outbox WHERE seq=?', (seq,))
 
+    def reader_repair_state(self, target_id, incident_id):
+        if not self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_repairs'").fetchone():
+            return 'no_matching_owner_repair_recorded'
+        row = self.db.execute('SELECT content FROM owner_repairs WHERE target=?', (target_id,)).fetchone()
+        repair = json.loads(row[0]) if row else {}
+        if repair.get('incident_id') != incident_id:
+            return 'no_matching_owner_repair_recorded'
+        return ('start_acknowledged' if repair.get('state') == 'start_acknowledged'
+                else 'claimed_outcome_unconfirmed')
+
     def heartbeat_report(self):
         """Project retained incidents for an explicitly selected owner reader.
 
@@ -709,21 +851,68 @@ class Monitor:
             "json_extract(content,'$.processing_state')='open' DESC, "
             "json_extract(content,'$.updated_at') DESC,id LIMIT 33").fetchall()
         incidents = []
+        has_observations = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reader_incident_observations'"
+        ).fetchone()
+        authenticated_targets = {
+            target['id'] for target in self.config['targets']
+            if target['kind'] == 'unit' and 'receiving_command' in target
+        }
         for (raw,) in rows[:32]:
             value = json.loads(raw)
             pending = self.db.execute("SELECT 1 FROM outbox WHERE "
                 "json_extract(content,'$.incident_id')=? AND "
                 "json_extract(content,'$.revision')<=? LIMIT 1",
                 (value['incident_id'], value['revision'])).fetchone()
-            incidents.append({**{key: value[key] for key in fields},
-                              'acceptance': 'pending' if pending else 'accepted'})
+            incident = {**{key: value[key] for key in fields},
+                        'acceptance': 'pending' if pending else 'accepted'}
+            target_id = value['operation_id'].removeprefix('service-')
+            if (target_id in authenticated_targets
+                    and value['processing_state'] == 'resolved'
+                    and value['summary'] == target_id + ': healthy.'):
+                # This is the successful authenticated check used by the observer
+                # transition. A start or causal ownership needs its own receipt.
+                incident['resolution_evidence'] = {
+                    'authenticated_reader': 'verified',
+                    'observed_at': value['updated_at'],
+                    'scope': 'selected_unit_receiving_probe',
+                }
+                observation = self.db.execute(
+                    'SELECT opening_reason, repair_state FROM reader_incident_observations '
+                    'WHERE incident=? AND target=?',
+                    (value['incident_id'], target_id),
+                ).fetchone() if has_observations else None
+                incident['resolution_evidence']['opening_observation'] = (
+                    observation[0] if observation and observation[0] in REASONS else 'not_retained'
+                )
+                incident['resolution_evidence']['owner_repair'] = (
+                    observation[1] if observation and observation[1] is not None
+                    else self.reader_repair_state(target_id, value['incident_id'])
+                )
+            incidents.append(incident)
+        # Keep the Matrix review trigger independent of other services and of
+        # the ordering/truncation of the general incident list.
+        matrix_review = {}
+        for target_id in sorted(authenticated_targets):
+            row = self.db.execute(
+                "SELECT content, EXISTS(SELECT 1 FROM outbox WHERE "
+                "json_extract(outbox.content,'$.incident_id')=json_extract(i.content,'$.incident_id') "
+                "AND json_extract(outbox.content,'$.revision')<=json_extract(i.content,'$.revision')) "
+                "FROM incidents AS i WHERE id=?", (target_id,),
+            ).fetchone()
+            if row is not None:
+                value, pending = json.loads(row[0]), row[1]
+                matrix_review[target_id] = {
+                    **{key: value[key] for key in ('incident_id', 'revision', 'processing_state')},
+                    'acceptance': 'pending' if pending else 'accepted',
+                }
         status = self.db.execute('SELECT value FROM status').fetchone()
         status = json.loads(status[0]) if status else {}
         report = dict(schema='daimon-alerts.heartbeat-report/v1',
             producer_id=self.config['producer_id'],
             checked_at=status.get('checked_at'),
             service_state=status.get('service_state', 'unobserved'),
-            incidents=incidents, more_incidents=len(rows) > 32)
+            incidents=incidents, more_incidents=len(rows) > 32, matrix_review=matrix_review)
         raw = (json.dumps(report, sort_keys=True) + '\n').encode()
         if len(raw) > 65536:
             raise ValueError('bounded heartbeat report required')
@@ -799,11 +988,39 @@ class Monitor:
                 'admission_renew_exhausted': 'admission renewal ran out of retries and the body restarted once in the last hour',
                 'admission_renew_repeated': 'admission renewal ran out of retries and the body restarted more than once in the last hour',
             }.get(reason, 'operator profile renewal could not be observed') + '.'
+        if target['kind'] == 'attention_heartbeat':
+            summary = target['id'] + ': ' + {
+                'healthy': 'automatic attention is running',
+                'attention_stopped': 'automatic attention is stopped',
+                'attention_stale': 'automatic attention has not completed a check in the last three minutes',
+            }.get(reason, 'automatic attention could not be observed') + '.'
+        if target['kind'] == 'mailbox_backlog':
+            summary = target['id'] + ': ' + {
+                'healthy': 'every delivered message was taken',
+                'mail_not_taken': 'delivered messages are waiting more than five minutes to be taken',
+            }.get(reason, 'the mailbox could not be observed') + '.'
+        unavailable = [row['id'] for row in target.get('_conversation_receivers', ())
+                       if row['state'] != 'ready']
+        if unavailable:
+            homes = ', '.join(unavailable[:2])
+            if len(unavailable) > 2:
+                homes += f' and {len(unavailable)-2} more'
+            summary = f'Conversation access unavailable on {homes}.'
+        elif target['kind'] == 'conversation_access' and prior:
+            prefix = 'Conversation access unavailable on '
+            previous = prior['summary']
+            if previous.startswith(prefix):
+                if reason == 'healthy':
+                    summary = 'Conversation access restored on ' + previous.removeprefix(prefix)
+                elif reason == 'observation_unreadable':
+                    summary = previous
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
                                             'admission_renew_exhausted') else 'error'
         if prior and prior['processing_state'] == 'open':
-            if active and prior['summary'] == summary:
+            # Renew a verified unchanged condition at most once per minute.
+            # Keeping the state open preserves the existing delivery intent.
+            if active and prior['summary'] == summary and now - prior['updated_at'] < 60:
                 return
             value = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
                          summary=summary, processing_state='open' if active else 'resolved',
@@ -824,6 +1041,12 @@ class Monitor:
                                  if target['kind'] == 'profile_renewal' else
                                  'Verify the selected conversation capture, daily review, memory retrieval and backup on this body.'
                                  if target['kind'] == 'dmk_lifecycle' else
+                                 'Check the per-Home Conversation access results. For a changed receiving binding, use the owning App requalification and verify access again. A public entry check does not sign in as a human.'
+                                 if target['kind'] == 'conversation_access' else
+                                 'Inspect the Gateway heartbeat status and its stop reason, then resume it through the supported heartbeat control. Pending mail stays queued; never replay messages or turns.'
+                                 if target['kind'] == 'attention_heartbeat' else
+                                 'Check that the host integrator is running and reading its inbox. Delivered mail stays in the mailbox; never resend or replay it.'
+                                 if target['kind'] == 'mailbox_backlog' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
                                  if target['kind'] in ('native_codex', 'incus_native', 'cgroup_memory', 'host_memory') else
                                  'Inspect the selected service and browser connection; recover explicitly and verify an actual operation. No models or automatic task retries.'),
@@ -832,6 +1055,31 @@ class Monitor:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO incidents VALUES(?,?)', (target['id'], raw))
             self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
+            if (active and value['revision'] == 1 and target['kind'] == 'unit'
+                    and 'receiving_command' in target):
+                self.db.execute(
+                    'CREATE TABLE IF NOT EXISTS reader_incident_observations('
+                    'seq INTEGER PRIMARY KEY, incident TEXT UNIQUE, target TEXT, opening_reason TEXT, '
+                    'authenticated_at INTEGER, repair_state TEXT)'
+                )
+                self.db.execute(
+                    'INSERT INTO reader_incident_observations(incident,target,opening_reason) VALUES(?,?,?)',
+                    (value['incident_id'], target['id'], reason),
+                )
+                self.db.execute(
+                    "DELETE FROM reader_incident_observations WHERE seq NOT IN ("
+                    "SELECT seq FROM reader_incident_observations ORDER BY seq DESC LIMIT 128)"
+                    " AND incident NOT IN (SELECT json_extract(content,'$.incident_id') FROM incidents)"
+                )
+            if (reason == 'healthy' and target['kind'] == 'unit' and 'receiving_command' in target
+                    and self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                        "AND name='reader_incident_observations'").fetchone()):
+                self.db.execute(
+                    'UPDATE reader_incident_observations SET authenticated_at=?, repair_state=? '
+                    'WHERE incident=? AND target=?',
+                    (value['updated_at'], self.reader_repair_state(target['id'], value['incident_id']),
+                     value['incident_id'], target['id']),
+                )
 
     def memory_resolution_ready(self, target, reason, counters, now):
         """Retain an open outage until lower PSI is sustained across real samples."""
@@ -889,9 +1137,9 @@ class Monitor:
             if demand_unit:
                 selected['demand_unit'] = demand_unit
             try:
-                return check(selected), selected.get('_counters')
+                return check(selected), selected
             except Exception:
-                return 'observation_unreadable', None
+                return 'observation_unreadable', target
         def observations():
             nonlocal available
             remote_kinds = {'incus_native', 'dmk_lifecycle', 'profile_renewal'}
@@ -920,7 +1168,8 @@ class Monitor:
                         heartbeat_at = time.monotonic() + 10
                     for future in done:
                         yield pending.pop(future), future.result()
-        for target, (reason, counters) in observations():
+        for target, (reason, observed) in observations():
+            counters = observed.get('_counters')
             try:
                 if counters is not None:
                     prior = self.db.execute('SELECT content FROM runtime_counters WHERE id=?',
@@ -938,12 +1187,17 @@ class Monitor:
             observed_at = int(time.time()) if live_clock else now
             resolution_ready = (self.memory_resolution_ready(target, reason, counters, observed_at)
                                 if available else True)
-            rows.append(dict(id=target['id'], state=reason if resolution_ready else 'recovery_pending'))
+            transition_pending = observed.get('_matrix_restart_pending', False)
+            row = dict(id=target['id'],
+                       state=reason if resolution_ready and not transition_pending else 'recovery_pending')
+            if '_conversation_receivers' in observed:
+                row['receivers'] = observed['_conversation_receivers']
+            rows.append(row)
             # Do not mutate uncertain revisions while acceptance is pending.
             if available:
                 # Unknown observation never resolves a retained outage.
-                if resolution_ready:
-                    self.transition(target, reason, observed_at)
+                if resolution_ready and not transition_pending:
+                    self.transition(observed, reason, observed_at)
                 # Retain the incident/outbox before consuming the counter edge.
                 # Service outage or a crash must not erase an observed restart.
                 if counters is not None:

@@ -3,6 +3,10 @@
 Use the existing `scripts/service_monitor.py` durable producer and the receiving
 Alerts core/Telegram/Sessions adapter. No model, bot consumer, Matrix inbox or
 failed-input replay is part of observation or infrastructure recovery.
+The existing probe renews an unchanged open incident at most once per minute.
+It retains the same ID, initial issue time and open state, so the receiver sees
+fresh evidence and the core creates no second open notification. Verified recovery
+resolves the same incident. An unreadable probe remains an observation problem.
 
 Add only explicitly selected targets to an owner-private observer config:
 
@@ -195,7 +199,13 @@ readers. For a Matrix `unit` target, optionally set `receiving_command` to an
 operator-owned argv (absolute executable, at most8 arguments). The existing
 service monitor first checks the unit, then runs this finite adapter with a
 12second deadline. It requires the closed `dm.monitor.matrix-receiving/v1`
-response with a Boolean `ready`; false reports `matrix_reader_unavailable`.
+response with a Boolean `ready`; a legacy false reports `matrix_reader_unavailable`.
+A current authenticated receiving check identifies the selected-contract failure
+as gate not selected, runtime binding changed, incomplete reader coverage, or
+reader authority unavailable. These bounded reasons identify the requirement
+that failed while keeping reader metadata private. Restart grace still requires
+an observed orderly lifecycle transition and the existing eligible transport
+reasons.
 Unknown, malformed or failed observations cannot resolve a retained incident.
 No new scheduler, model activation, message or automatic retransmission is added.
 
@@ -345,6 +355,13 @@ are projected, open incidents first; `more_incidents` explicitly signals omitted
 entries. Use the existing authenticated paginated incident API for the remainder.
 Neither truncation nor an unavailable observer establishes health.
 
+A Matrix-only review task selects `/matrix_review` and `/service_state`.
+The bounded Matrix index contains current incident identities, revisions, states
+and acceptance for the configured authenticated readers. Unrelated service
+revisions and report reordering do not change this index. It retains Matrix
+change evidence independently of truncation in the general list. Read the
+matching full incident before any action.
+
 An explicitly selected existing heartbeat report source can compare `/incidents`,
 `/service_state` and `/more_incidents`, excluding the changing `/checked_at` clock
 from activation hashes. Check the report's observation time and the authenticated
@@ -464,3 +481,79 @@ a legacy claim lacking its original revision remains unconfirmed. Authenticated
 receiving and accepted same-incident higher-revision resolution establish recovery.
 The ordinary safe report carries that outcome for change-driven notification.
 Do not require a Reports/LLM execution before invoking this programmatic recovery.
+
+### Conversation public access
+
+Add one `conversation_access` target to the existing critical-service observer
+using its `--extend-to` operation. Select the owning DaimonApp
+`scripts/interaction_access_probe.py` with an absolute Python executable,
+an immutable absolute script path and up to eight exact Home HTTPS origins.
+The group consumes a single bounded pass on the existing cadence. It checks
+the public Conversation shell and expected anonymous API fence. A known
+receiver/Alerts binding rejection opens an availability incident distinct from
+transport or unexpected response. The next healthy full-roster observation
+resolves it. Invalid, partial or inconsistent output is an observation failure.
+
+The observer's existing tick receipt includes `targets[].receivers` for this
+target when the full roster was observed. Each row contains only the configured
+Home slug and the closed App observation state. Use those rows for the owning
+Sysops handoff, including when one receiver has a binding failure and another
+has a transport failure. Missing rows indicate unavailable observation. The
+group keeps one incident and reports affected Home names without exposing
+response bodies or adding another probe. The resolved incident retains the
+last named affected Homes. An unreadable observation preserves those names
+and leaves the incident open until the full roster is healthy.
+
+Inspect the App probe's per-origin result to locate an affected receiver.
+Use the owning App requalification for a known binding change. Preserve
+the current actor, dependent signatures and voice maintenance fence. A public
+probe cannot establish a human's authenticated browser journey. No credentials
+are accepted by the probe and this observer does not apply any App repair.
+
+An exact healthy resolution from a configured authenticated unit probe includes
+`resolution_evidence` on its existing heartbeat incident projection. It records
+the authenticated read that closed that incident and its observation time.
+Standby, retired placements and checks without an authenticated reader do not
+carry this evidence. A successful observation cannot establish the cause of the
+preceding failure or attribute a service restart without its own receipt.
+
+For new authenticated reader incidents, the local observer keeps the opening
+observation, successful authenticated read time, and same-incident owner repair
+state in one bounded journal. Retention keeps 128 recent rows plus current
+incidents. A successful start response, a claimed start with unknown outcome,
+and no matching repair record remain distinct. Historical incidents without
+an opening observation explicitly say it was not retained. An observation or
+start acknowledgment does not attribute the underlying fault or causal repair.
+
+The authenticated receiving probe spaces reads after typed, retryable roster
+contention with finite backoff (100, 300, 700, 1200 ms). All reads still share
+the original eight-second absolute client deadline and process binding.
+Persistent contention, invalid roster, bad authentication and a changed
+process still fail readiness. No service start is attempted for this result.
+
+If an operator check overlaps a scheduled check, the probe waits up to 1.5
+seconds for the shared status request lock. Persistent probe contention is
+reported as probe contention, without claiming the Matrix reader failed.
+An authenticated roster observation distinguishes transient database contention,
+an unavailable roster and an invalid roster. The monitor retains those typed
+opening observations alongside each incident's verified resolution and any
+matching repair receipt.
+
+During a Matrix update, the unit can be active before the Unix status socket
+exists. The reader distinguishes an absent socket, a refused connection and a
+connection timeout. These are observations about the configured socket; only
+the lifecycle record establishes whether a deployment was in progress. Keep
+monitoring during updates and require a successful authenticated read for
+recovery.
+
+
+For an authenticated Matrix unit that recently left its active state cleanly,
+the observer reports recovery pending for missing/refused startup sockets and
+unit transitions for up to 75 seconds from the systemd active exit timestamp.
+The clock starts at the exit, regardless of when the observer next runs.
+A failure result, systemd automatic restarts, an invalid reader response, or a
+missing lifecycle observation gets ordinary alert handling. This is evidence of
+an orderly transition, not attribution to an operator or a specific deployment.
+An outage already open remains open, and a fresh authenticated read is still
+required to close it. The observer uses its existing schedule and continues
+probing throughout the window.

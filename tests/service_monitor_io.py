@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
@@ -170,6 +171,62 @@ class Probes(unittest.TestCase):
                           redirect_stdout(output)):
                         exec(CHECK, {})
                     self.assertEqual(json.loads(output.getvalue())['state'], expected)
+    def test_matrix_reader_only_defers_recent_orderly_transitions(self):
+        from subprocess import CompletedProcess
+        target = dict(id='matrix', resource_ref='host', kind='unit', unit='matrix.service',
+                      scope='system', receiving_command=['/selected-reader'])
+        cases = [
+            ('inactive', 'success', '0', '100000000', 164, 'healthy', 'unit_inactive', True),
+            ('active', 'success', '0', '100000000', 164, 'matrix_status_socket_missing',
+             'matrix_status_socket_missing', True),
+            ('active', 'success', '0', '100000000', 175, 'matrix_status_socket_missing',
+             'matrix_status_socket_missing', False),
+            ('active', 'success', '0', '100000000', 164, 'healthy', 'healthy', False),
+            ('active', 'success', '1', '100000000', 164, 'matrix_status_socket_missing',
+             'matrix_status_socket_missing', False),
+            ('active', 'success', '0', '0', 164, 'matrix_status_socket_missing',
+             'matrix_status_socket_missing', False),
+            ('active', 'success', '0', '100000000', 164, 'matrix_roster_invalid',
+             'matrix_roster_invalid', False),
+            ('failed', 'exit-code', '0', '100000000', 164, 'healthy', 'unit_inactive', False),
+        ]
+        for state, result, restarts, exited, now, reading, expected, pending in cases:
+            with self.subTest(state=state, result=result, reading=reading, now=now):
+                props = (f'LoadState=loaded\nActiveState={state}\nResult={result}\n'
+                         f'NRestarts={restarts}\nActiveExitTimestampMonotonic={exited}\n'
+                         'ActiveEnterTimestampMonotonic=150000000\n')
+                selected = dict(target)
+                with patch('service_monitor.subprocess.run', return_value=CompletedProcess(
+                        [], 0, stdout=props)), patch('service_monitor.matrix_receiving',
+                        return_value=reading), patch('service_monitor.time.monotonic', return_value=now):
+                    self.assertEqual(probe(selected), expected)
+                self.assertEqual(selected.get('_matrix_restart_pending', False), pending)
+
+    def test_conversation_access_requires_full_roster_and_reports_binding_failure(self):
+        from subprocess import CompletedProcess
+        origins = ['https://first.dmn.homes', 'https://second.dmn.homes']
+        target = dict(id='conversation-access', resource_ref='host', kind='conversation_access',
+                      command=['/usr/bin/python3', '/selected/access_probe.py', *origins])
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = configuration(Path(directory))
+            Monitor.validate(dict(cfg, targets=[*cfg['targets'], target]))
+            with self.assertRaises(ValueError):
+                Monitor.validate(dict(cfg, targets=[dict(target, command=target['command'] + [origins[0]])]))
+        for states, exit_code, expected in (
+                (['ready', 'ready'], 0, 'healthy'),
+                (['ready', 'receiver_binding_changed'], 1, 'conversation_access_needs_requalification'),
+                (['unexpected_entry_response', 'ready'], 1, 'conversation_entry_unavailable'),
+                (['ready'], 0, 'observation_unreadable'),
+                (['ready', 'alerts_binding_changed'], 0, 'observation_unreadable'),
+                (['ready', 'ready'], 2, 'observation_unreadable')):
+            output = json.dumps(dict(schema='daimonapp.conversation-access-observation/v1',
+                                     scope='anonymous_public_entry', receivers=[
+                                         dict(origin=origin, state=state)
+                                         for origin, state in zip(origins, states)]))
+            with self.subTest(states=states, exit_code=exit_code), patch(
+                    'service_monitor.subprocess.run',
+                    return_value=CompletedProcess(target['command'], exit_code, output, '')):
+                self.assertEqual(probe(target), expected)
 
     def test_explicit_https_group_is_bounded_and_credential_free(self):
         target=dict(id='deployment',resource_ref='fictional-host',kind='https_health_group',
@@ -317,7 +374,13 @@ class Probes(unittest.TestCase):
             with patch('service_monitor.subprocess.run', return_value=result) as run:
                 self.assertEqual(matrix_receiving(target['command']), expected)
                 self.assertEqual(run.call_args.kwargs['timeout'], 12)
-        for state in ('matrix_local_capability_expiring', 'matrix_listener_unavailable'):
+        for state in ('matrix_local_capability_expiring', 'matrix_listener_unavailable',
+                      'matrix_probe_contended', 'matrix_roster_contended',
+                      'matrix_gate_not_selected', 'matrix_runtime_binding_changed',
+                      'matrix_reader_coverage_incomplete', 'matrix_reader_authority_unavailable',
+                      'matrix_roster_invalid', 'matrix_roster_unavailable',
+                      'matrix_status_socket_missing', 'matrix_status_socket_refused',
+                      'matrix_status_socket_timeout'):
             result = Mock(returncode=0, stdout=json.dumps(dict(schema='dm.monitor.matrix-receiving/v2', state=state)))
             with patch('service_monitor.subprocess.run', return_value=result):
                 self.assertEqual(matrix_receiving(target['command']), state)
@@ -400,6 +463,39 @@ class Durable(unittest.TestCase):
         self.client.call.side_effect=call
         self.config=configuration(self.directory)
 
+    def test_conversation_tick_hands_off_per_receiver_failure_and_clears_on_ready(self):
+        from subprocess import CompletedProcess
+        origins = ['https://first.dmn.homes', 'https://second.dmn.homes']
+        target = dict(id='conversation-access', resource_ref='host', kind='conversation_access',
+                      command=['/usr/bin/python3', '/selected/access_probe.py', *origins])
+        def result(states, code):
+            return CompletedProcess(target['command'], code, json.dumps(dict(
+                schema='daimonapp.conversation-access-observation/v1', scope='anonymous_public_entry',
+                receivers=[dict(origin=origin, state=state, private='not projected')
+                           for origin, state in zip(origins, states)])), '')
+
+        monitor = Monitor(dict(self.config, targets=[target]), self.client)
+        try:
+            mixed = ['receiver_binding_changed', 'transport_unavailable']
+            with patch('service_monitor.subprocess.run', return_value=result(mixed, 1)):
+                observation = monitor.tick(now=10)['targets'][0]
+            self.assertEqual(observation['receivers'], [
+                {'id':'first', 'state':mixed[0]}, {'id':'second', 'state':mixed[1]},
+            ])
+            self.assertEqual(self.sent[-1]['summary'], 'Conversation access unavailable on first, second.')
+            with patch('service_monitor.subprocess.run', return_value=result(['ready'], 0)):
+                self.assertNotIn('receivers', monitor.tick(now=11)['targets'][0])
+            self.assertEqual(len(self.sent), 1)
+            self.assertEqual(self.sent[-1]['processing_state'], 'open')
+            with patch('service_monitor.subprocess.run', return_value=result(['ready', 'ready'], 0)):
+                self.assertEqual(monitor.tick(now=12)['targets'][0]['state'], 'healthy')
+            self.assertEqual(self.sent[-1]['processing_state'], 'resolved')
+            self.assertEqual(self.sent[-1]['summary'], 'Conversation access restored on first, second.')
+            self.assertEqual(self.sent[0]['incident_id'], self.sent[-1]['incident_id'])
+            self.assertEqual(self.sent[-1]['revision'], 2)
+        finally:
+            monitor.close()
+
     def test_reader_refresh_preserves_incident_pending_version_and_lost_reply(self):
         target=dict(id='matrix',resource_ref='body',kind='unit',unit='matrix.service',
                     receiving_command=['/old-reader'])
@@ -460,6 +556,69 @@ class Durable(unittest.TestCase):
             self.assertEqual(len(self.sent),2) # Reporting emits no network call.
         finally:monitor.close()
 
+    def test_matrix_restart_window_preserves_open_incident_until_authenticated(self):
+        reader = dict(id='matrix', resource_ref='host', kind='unit',
+                      unit='matrix.service', receiving_command=['/selected-reader'])
+
+        def starting(target):
+            target['_matrix_restart_pending'] = True
+            return 'matrix_status_socket_missing'
+
+        monitor = Monitor(dict(self.config, targets=[reader]), self.client)
+        try:
+            pending = monitor.tick(starting, now=10)
+            self.assertEqual(pending['targets'], [dict(id='matrix', state='recovery_pending')])
+            self.assertEqual(monitor.heartbeat_report()['incidents'], [])
+            monitor.tick(lambda _: 'matrix_status_socket_missing', now=85)
+            opened, = monitor.heartbeat_report()['incidents']
+            self.assertEqual(opened['processing_state'], 'open')
+            monitor.tick(starting, now=86)
+            self.assertEqual(monitor.heartbeat_report()['incidents'], [opened])
+            monitor.tick(lambda _: 'healthy', now=87)
+            closed, = monitor.heartbeat_report()['incidents']
+            self.assertEqual(closed['incident_id'], opened['incident_id'])
+            self.assertEqual(closed['resolution_evidence']['authenticated_reader'], 'verified')
+        finally:
+            monitor.close()
+
+    def test_heartbeat_report_distinguishes_authenticated_resolution_from_standby(self):
+        reader = dict(id='matrix', resource_ref='host', kind='unit',
+                      unit='matrix.service', receiving_command=['/selected-reader'])
+        other = dict(id='ordinary', resource_ref='host', kind='unit', unit='ordinary.service')
+        monitor = Monitor(dict(self.config, targets=[reader, other]), self.client)
+        try:
+            monitor.tick(lambda _: 'matrix_status_socket_missing', now=10)
+            monitor.tick(lambda t: 'healthy' if t['id'] == 'matrix' else 'standby', now=11)
+            incidents = {i['operation_id']: i for i in monitor.heartbeat_report()['incidents']}
+            self.assertEqual(incidents['service-matrix']['resolution_evidence'], {
+                'authenticated_reader': 'verified',
+                'observed_at': 11,
+                'scope': 'selected_unit_receiving_probe',
+                'opening_observation': 'matrix_status_socket_missing',
+                'owner_repair': 'no_matching_owner_repair_recorded',
+            })
+            with monitor.db:
+                monitor.db.execute('CREATE TABLE owner_repairs(target TEXT PRIMARY KEY, content TEXT)')
+            monitor.tick(lambda _: 'unit_inactive', now=12)
+            incident = next(i['incident_id'] for i in monitor.heartbeat_report()['incidents']
+                            if i['operation_id'] == 'service-matrix')
+            with monitor.db:
+                monitor.db.execute('INSERT INTO owner_repairs VALUES(?,?)', ('matrix', json.dumps({
+                    'incident_id': incident, 'state': 'claimed',
+                })))
+            monitor.tick(lambda t: 'healthy' if t['id'] == 'matrix' else 'standby', now=13)
+            closure = monitor.db.execute(
+                'SELECT opening_reason, authenticated_at, repair_state '
+                'FROM reader_incident_observations WHERE incident=?', (incident,),
+            ).fetchone()
+            self.assertEqual(closure, ('unit_inactive', 13, 'claimed_outcome_unconfirmed'))
+            monitor.tick(lambda _: 'observation_unreadable', now=14)
+            monitor.tick(lambda _: 'standby', now=15)
+            self.assertTrue(all('resolution_evidence' not in i
+                                for i in monitor.heartbeat_report()['incidents']))
+        finally:
+            monitor.close()
+
     def test_heartbeat_report_keeps_pending_acceptance_and_restarts_without_replay(self):
         monitor=Monitor(self.config,self.client)
         try:
@@ -477,6 +636,31 @@ class Durable(unittest.TestCase):
             monitor.flush()
             self.assertEqual(monitor.heartbeat_report()['incidents'][0]['acceptance'],'accepted')
         finally:monitor.close()
+
+    def test_matrix_review_trigger_ignores_unrelated_incidents_and_list_truncation(self):
+        reader = dict(id='matrix', resource_ref='body', kind='unit',
+                      unit='matrix.service', receiving_command=['/selected-reader'])
+        browser = self.config['targets'][0]
+        monitor = Monitor(dict(self.config, targets=[reader, browser]), self.client)
+        try:
+            monitor.tick(lambda target: 'unit_inactive' if target['id'] == 'matrix'
+                         else 'healthy', now=10)
+            first = monitor.heartbeat_report()
+            self.assertEqual(first['matrix_review']['matrix']['processing_state'], 'open')
+            monitor.tick(lambda target: 'healthy' if target['id'] == 'matrix'
+                         else 'extension_disconnected', now=11)
+            recovered = monitor.heartbeat_report()
+            self.assertEqual(recovered['matrix_review']['matrix']['processing_state'], 'resolved')
+            self.assertEqual(recovered['matrix_review']['matrix']['revision'], 2)
+            for index in range(40):
+                monitor.transition(dict(browser, id='other'+str(index)),
+                                   'extension_disconnected', 20+index)
+            crowded = monitor.heartbeat_report()
+            self.assertTrue(crowded['more_incidents'])
+            self.assertNotIn('service-matrix', [row['operation_id'] for row in crowded['incidents']])
+            self.assertEqual(crowded['matrix_review'], recovered['matrix_review'])
+        finally:
+            monitor.close()
 
     def test_heartbeat_report_bounds_output_and_refuses_pending_file_alias(self):
         monitor=Monitor(self.config,self.client)
@@ -511,6 +695,25 @@ class Durable(unittest.TestCase):
             monitor.tick(lambda _:'extension_disconnected',now=14)
             self.assertNotEqual(self.sent[-1]['incident_id'],first)
         finally:monitor.close()
+
+    def test_current_open_observation_renews_without_reopening(self):
+        monitor=Monitor(self.config,self.client)
+        try:
+            monitor.tick(lambda _:'extension_disconnected',now=10)
+            monitor.tick(lambda _:'extension_disconnected',now=69)
+            self.assertEqual(len(self.sent),1)
+            monitor.tick(lambda _:'extension_disconnected',now=70)
+            first,current=self.sent
+            self.assertEqual(current['incident_id'],first['incident_id'])
+            self.assertEqual(current['revision'],first['revision']+1)
+            self.assertEqual(current['source_at'],first['source_at'])
+            self.assertEqual(current['updated_at'],70)
+            self.assertEqual(current['processing_state'],'open')
+            monitor.tick(lambda _:'healthy',now=71)
+            self.assertEqual(self.sent[-1]['incident_id'],first['incident_id'])
+            self.assertEqual(self.sent[-1]['processing_state'],'resolved')
+        finally:
+            monitor.close()
 
     def test_lost_acceptance_freezes_exact_revision_across_restart(self):
         self.client.call.side_effect=Unavailable()
@@ -681,14 +884,20 @@ class HTTP(unittest.TestCase):
         cfg=configuration(self.directory);cfg['base_url']=self.base
         monitor=Monitor(cfg)
         try:
-            self.assertEqual(monitor.tick(lambda _:'extension_disconnected')['service_state'],'available')
+            now=int(time.time())
+            self.assertEqual(monitor.tick(lambda _:'extension_disconnected',now=now-61)['service_state'],'available')
             value=json.loads(monitor.db.execute('select content from incidents').fetchone()[0])
             route='/v1/incidents/fictional-services/'+value['incident_id']
-            self.assertEqual(self.call('GET',route)[1]['projection']['processing_state'],'open')
+            snapshot=self.call('GET',route)[1]
+            self.assertEqual(snapshot['projection']['processing_state'],'open')
+            monitor.tick(lambda _:'extension_disconnected',now=now)
+            renewed=self.call('GET',route)[1]
+            self.assertEqual(renewed['projection']['revision'],2)
+            self.assertEqual(renewed['deliveries'],snapshot['deliveries'])
             monitor.tick(lambda _:'healthy')
             result=self.call('GET',route)[1]['projection']
             self.assertEqual(result['processing_state'],'resolved')
-            self.assertEqual(result['revision'],2)
+            self.assertEqual(result['revision'],3)
             relocated=dict(cfg,targets=[dict(cfg['targets'][0],resource_ref='receiving-browser')])
             monitor.close()
             monitor=None
