@@ -177,6 +177,28 @@ def gateway_supervision(command):
     return 'observation_unreadable'
 
 
+ATTENTION_STATES = {'healthy', 'observation_unreadable', 'attention_stopped', 'attention_stale'}
+MAILBOX_STATES = {'healthy', 'observation_unreadable', 'mail_not_taken'}
+
+
+def closed_probe(command, schema, states):
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
+        value = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        if (isinstance(value, dict) and set(value) == {'schema', 'state'}
+                and value['schema'] == schema and isinstance(value['state'], str)
+                and value['state'] in states):
+            return value['state']
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return 'observation_unreadable'
+
+
+def attention_heartbeat(command):
+    """Closed state of a Gateway's automatic attention (heartbeat) loop."""
+    return closed_probe(command, 'dm.monitor.attention-heartbeat/v1', ATTENTION_STATES)
+
+
 def dmk_lifecycle(command):
     try:
         result = subprocess.run(command, capture_output=True, timeout=10, text=True, check=True)
@@ -188,6 +210,8 @@ def dmk_lifecycle(command):
     except (ValueError, OSError, subprocess.SubprocessError):
         pass
     return 'observation_unreadable'
+
+
 CONVERSATION_ACCESS_STATES = {
     'ready', 'receiver_binding_changed', 'alerts_binding_changed',
     'unexpected_access_response', 'unexpected_entry_response', 'transport_unavailable',
@@ -268,6 +292,10 @@ def probe(target):
         return dmk_lifecycle(target['command'])
     if target['kind'] == 'conversation_access':
         return conversation_access(target)
+    if target['kind'] == 'attention_heartbeat':
+        return attention_heartbeat(target['command'])
+    if target['kind'] == 'mailbox_backlog':
+        return closed_probe(target['command'], 'dm.monitor.mailbox-backlog/v1', MAILBOX_STATES)
     if target['kind'] == 'provider_auth':
         try:
             result = subprocess.run(target['command'], capture_output=True,
@@ -448,7 +476,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'conversation_access_needs_requalification', 'conversation_entry_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', *MATRIX_RECEIVING_STATES,
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES | ATTENTION_STATES | MAILBOX_STATES
 
 
 class BindingChanged(ValueError):
@@ -472,15 +500,17 @@ class Monitor:
         gateway_checks = sum(t.get('kind') == 'gateway_supervision' for t in targets)
         if gateway_checks > 4:
             raise ValueError('at most four Gateway supervision checks per observer')
-        if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16
-                or not 1 <= len(targets) <= 16 + gateway_checks + app_checks + dmk_checks + profile_checks
+        attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
+        if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
+                or not 1 <= len(targets) <= 16 + gateway_checks + app_checks + dmk_checks + attention_checks + profile_checks
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
-            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision'):
+            if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision',
+                                  'attention_heartbeat', 'mailbox_backlog'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -958,6 +988,17 @@ class Monitor:
                 'admission_renew_exhausted': 'admission renewal ran out of retries and the body restarted once in the last hour',
                 'admission_renew_repeated': 'admission renewal ran out of retries and the body restarted more than once in the last hour',
             }.get(reason, 'operator profile renewal could not be observed') + '.'
+        if target['kind'] == 'attention_heartbeat':
+            summary = target['id'] + ': ' + {
+                'healthy': 'automatic attention is running',
+                'attention_stopped': 'automatic attention is stopped',
+                'attention_stale': 'automatic attention has not completed a check in the last three minutes',
+            }.get(reason, 'automatic attention could not be observed') + '.'
+        if target['kind'] == 'mailbox_backlog':
+            summary = target['id'] + ': ' + {
+                'healthy': 'every delivered message was taken',
+                'mail_not_taken': 'delivered messages are waiting more than five minutes to be taken',
+            }.get(reason, 'the mailbox could not be observed') + '.'
         unavailable = [row['id'] for row in target.get('_conversation_receivers', ())
                        if row['state'] != 'ready']
         if unavailable:
@@ -969,7 +1010,9 @@ class Monitor:
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
                                             'admission_renew_exhausted') else 'error'
         if prior and prior['processing_state'] == 'open':
-            if active and prior['summary'] == summary:
+            # Renew a verified unchanged condition at most once per minute.
+            # Keeping the state open preserves the existing delivery intent.
+            if active and prior['summary'] == summary and now - prior['updated_at'] < 60:
                 return
             value = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
                          summary=summary, processing_state='open' if active else 'resolved',
@@ -992,6 +1035,10 @@ class Monitor:
                                  if target['kind'] == 'dmk_lifecycle' else
                                  'Check the per-Home Conversation access results. For a changed receiving binding, use the owning App requalification and verify access again. A public entry check does not sign in as a human.'
                                  if target['kind'] == 'conversation_access' else
+                                 'Inspect the Gateway heartbeat status and its stop reason, then resume it through the supported heartbeat control. Pending mail stays queued; never replay messages or turns.'
+                                 if target['kind'] == 'attention_heartbeat' else
+                                 'Check that the host integrator is running and reading its inbox. Delivered mail stays in the mailbox; never resend or replay it.'
+                                 if target['kind'] == 'mailbox_backlog' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
                                  if target['kind'] in ('native_codex', 'incus_native', 'cgroup_memory', 'host_memory') else
                                  'Inspect the selected service and browser connection; recover explicitly and verify an actual operation. No models or automatic task retries.'),
