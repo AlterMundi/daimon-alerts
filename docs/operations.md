@@ -397,6 +397,41 @@ worker configures a separate paired review. Its earlier broad-scope receipts
 cannot qualify the newly selected conversation. These operational checks do
 not certify a canonical memory write.
 
+### Operator profile renewal
+
+A receiving body renews its own finite operator profiles. Its supervising
+parent runs the signed renewal while the runtime is stopped, at start and by a
+graceful restart once the renewal window opens. That window is the shorter of
+seven days and a quarter of the profile lifetime. The critical-service observer
+can select one `profile_renewal` target per body, so a failing renewal is
+visible well before the profiles expire. Its command accepts only a closed
+`dm.monitor.profile-renewal/v1` response.
+
+`scripts/profile_renewal_probe.py` uses the same preventive SysOps transport as
+the daily review probe. On the observed body it reads only the public signed
+runtime bundle's profile schedule and the body's renewal backoff state. When a
+unit is selected, it also reads the last hour of that unit's journal. Pass
+`--scope none` for a body that has no automatic renewal yet. The probe never
+reads custody, starts a renewal or restart, or sends anything. Without a state
+file, no failed renewal has been recorded.
+
+| State | Severity | Meaning |
+|---|---|---|
+| `profiles_expired` | error | An active profile is past its end |
+| `renewal_failing` | error | Profiles are due and the renewal state records failures |
+| `renewal_overdue` | error | The window opened more than 24 hours ago and the profiles are still due |
+| `admission_renew_repeated` | error | More than one runtime exit with exhausted admission renewal in the last hour |
+| `admission_renew_exhausted` | warning | One such exit in the last hour |
+
+Exhausted admission renewal means an `admission-renew-failed`,
+`admission-renew-deadline` or `lease-hard-deadline` runtime exit. Failures
+recorded before the window opens are stale and are not reported. A body whose
+schedule cannot be read is reported as `observation_unreadable`. Confirm that
+the transport works before you select a body. Renewal is the body's own
+maintenance: recovery lets its retry schedule run, or restarts it through its
+owning unit. Never copy or re-sign another body's profiles, and never replay
+messages or turns.
+
 ### Change a daily DMK observation time
 
 After selecting the worker's intended calendar, prepare a private observer
