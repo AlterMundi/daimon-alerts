@@ -228,6 +228,21 @@ class Probes(unittest.TestCase):
                     return_value=CompletedProcess(target['command'], exit_code, output, '')):
                 self.assertEqual(probe(target), expected)
 
+    def test_each_body_unit_is_selectable_within_a_bound(self):
+        def unit(i):
+            return dict(id=f'body-{i}', resource_ref='fictional-host', kind='unit',
+                        unit=f'fictional-body-{i}.service', scope='user')
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = configuration(Path(directory))
+            others = [dict(id=f'web-{i}', resource_ref='fictional-host', kind='http_health',
+                           base_url='http://127.0.0.1:10086') for i in range(4)]
+            Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(24)]))
+            with self.assertRaises(ValueError):
+                Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(25)]))
+            with self.assertRaises(ValueError):
+                Monitor.validate(dict(cfg, targets=[dict(t, id=f'web-{i}') for i, t in
+                                                    enumerate(others * 5)]))
+
     def test_explicit_https_group_is_bounded_and_credential_free(self):
         target=dict(id='deployment',resource_ref='fictional-host',kind='https_health_group',
                     endpoints=[dict(id='one',url='https://one.example/interaction/health'),
