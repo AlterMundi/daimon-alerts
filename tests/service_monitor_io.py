@@ -225,8 +225,38 @@ class Probes(unittest.TestCase):
                                          for origin, state in zip(origins, states)]))
             with self.subTest(states=states, exit_code=exit_code), patch(
                     'service_monitor.subprocess.run',
-                    return_value=CompletedProcess(target['command'], exit_code, output, '')):
+                    return_value=CompletedProcess(target['command'], exit_code, output, '')), patch(
+                    'service_monitor.time.sleep'):
                 self.assertEqual(probe(target), expected)
+
+    def test_conversation_access_confirms_transient_failure_once(self):
+        from subprocess import CompletedProcess
+        origins = ['https://first.dmn.homes', 'https://second.dmn.homes']
+        target = dict(id='conversation-access', resource_ref='host', kind='conversation_access',
+                      command=['/usr/bin/python3', '/selected/access_probe.py', *origins])
+        def result(states):
+            return CompletedProcess(target['command'], 0 if set(states) == {'ready'} else 1, json.dumps(dict(
+                schema='daimonapp.conversation-access-observation/v1', scope='anonymous_public_entry',
+                receivers=[dict(origin=origin, state=state) for origin, state in zip(origins, states)])), '')
+        for first, second, expected, reads in (
+                (['transport_unavailable', 'ready'], ['ready', 'ready'], 'healthy', 2),
+                (['unexpected_entry_response', 'ready'], ['unexpected_entry_response', 'ready'],
+                 'conversation_entry_unavailable', 2),
+                (['unexpected_access_response', 'transport_unavailable'], ['ready', 'ready'], 'healthy', 2),
+                (['receiver_binding_changed', 'transport_unavailable'], ['ready', 'ready'],
+                 'conversation_access_needs_requalification', 1),
+                (['ready', 'ready'], ['transport_unavailable', 'ready'], 'healthy', 1)):
+            with self.subTest(first=first, second=second), patch(
+                    'service_monitor.subprocess.run', side_effect=[result(first), result(second)]) as run, patch(
+                    'service_monitor.time.sleep') as sleep:
+                self.assertEqual(probe(target), expected)
+                self.assertEqual(run.call_count, reads)
+                if reads == 2:
+                    sleep.assert_called_once_with(3)
+                    self.assertEqual(target['_conversation_receivers'],
+                                     [{'id': 'first', 'state': second[0]}, {'id': 'second', 'state': second[1]}])
+                else:
+                    sleep.assert_not_called()
 
     def test_each_body_unit_is_selectable_within_a_bound(self):
         def unit(i):

@@ -218,7 +218,29 @@ CONVERSATION_ACCESS_STATES = {
 }
 
 
+CONVERSATION_ACCESS_TRANSIENT_STATES = {
+    'transport_unavailable', 'unexpected_entry_response', 'unexpected_access_response',
+}
+
+
 def conversation_access(target):
+    """Confirm a transient public-entry failure once before reporting it.
+
+    A single dropped request from this observer to a remote Home opened and
+    closed incidents within two minutes while the Home stayed reachable
+    (2026-12-12). Binding changes are reported on the first observation.
+    """
+    reason = _conversation_access_once(target)
+    if reason != 'conversation_entry_unavailable':
+        return reason
+    states = {row['state'] for row in target.get('_conversation_receivers', ())}
+    if not states <= CONVERSATION_ACCESS_TRANSIENT_STATES | {'ready'}:
+        return reason
+    time.sleep(3)
+    return _conversation_access_once(target)
+
+
+def _conversation_access_once(target):
     """Read the owning App probe's closed, fixed-roster observation."""
     target.pop('_conversation_receivers', None)
     try:
