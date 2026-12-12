@@ -229,7 +229,9 @@ class Probes(unittest.TestCase):
                     'service_monitor.time.sleep'):
                 self.assertEqual(probe(target), expected)
 
-    def test_conversation_access_confirms_transient_failure_once(self):
+    def test_conversation_access_confirms_transient_failure_twice(self):
+        # A Home over a slow tunnel (about 3.2 s per probe) can miss two probes
+        # in a row while staying reachable: confirm at 4 s and again at 8 s.
         from subprocess import CompletedProcess
         origins = ['https://first.dmn.homes', 'https://second.dmn.homes']
         target = dict(id='conversation-access', resource_ref='host', kind='conversation_access',
@@ -238,25 +240,33 @@ class Probes(unittest.TestCase):
             return CompletedProcess(target['command'], 0 if set(states) == {'ready'} else 1, json.dumps(dict(
                 schema='daimonapp.conversation-access-observation/v1', scope='anonymous_public_entry',
                 receivers=[dict(origin=origin, state=state) for origin, state in zip(origins, states)])), '')
-        for first, second, expected, reads in (
-                (['transport_unavailable', 'ready'], ['ready', 'ready'], 'healthy', 2),
-                (['unexpected_entry_response', 'ready'], ['unexpected_entry_response', 'ready'],
-                 'conversation_entry_unavailable', 2),
-                (['unexpected_access_response', 'transport_unavailable'], ['ready', 'ready'], 'healthy', 2),
-                (['receiver_binding_changed', 'transport_unavailable'], ['ready', 'ready'],
-                 'conversation_access_needs_requalification', 1),
-                (['ready', 'ready'], ['transport_unavailable', 'ready'], 'healthy', 1)):
-            with self.subTest(first=first, second=second), patch(
-                    'service_monitor.subprocess.run', side_effect=[result(first), result(second)]) as run, patch(
+        ready = ['ready', 'ready']
+        down = ['transport_unavailable', 'ready']
+        for name, reads, expected, sleeps in (
+                ('healthy first', [ready], 'healthy', []),
+                ('recovers at 4 s', [down, ready], 'healthy', [4]),
+                ('recovers at 8 s', [down, ['unexpected_entry_response', 'ready'], ready], 'healthy', [4, 8]),
+                ('both receivers recover at 8 s',
+                 [['unexpected_access_response', 'transport_unavailable'], down, ready], 'healthy', [4, 8]),
+                ('confirmed twice', [down, ['unexpected_entry_response', 'ready'], down],
+                 'conversation_entry_unavailable', [4, 8]),
+                ('binding change first', [['receiver_binding_changed', 'transport_unavailable']],
+                 'conversation_access_needs_requalification', []),
+                ('binding change at 4 s', [down, ['ready', 'receiver_binding_changed']],
+                 'conversation_access_needs_requalification', [4]),
+                ('unreadable at 4 s', [down, CompletedProcess(target['command'], 2, '', '')],
+                 'observation_unreadable', [4])):
+            side_effect = [r if isinstance(r, CompletedProcess) else result(r) for r in reads]
+            with self.subTest(name), patch('service_monitor.subprocess.run',
+                                           side_effect=side_effect + [result(ready)]) as run, patch(
                     'service_monitor.time.sleep') as sleep:
                 self.assertEqual(probe(target), expected)
-                self.assertEqual(run.call_count, reads)
-                if reads == 2:
-                    sleep.assert_called_once_with(3)
+                self.assertEqual(run.call_count, len(reads))
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], sleeps)
+                last = reads[-1]
+                if isinstance(last, list):
                     self.assertEqual(target['_conversation_receivers'],
-                                     [{'id': 'first', 'state': second[0]}, {'id': 'second', 'state': second[1]}])
-                else:
-                    sleep.assert_not_called()
+                                     [{'id': 'first', 'state': last[0]}, {'id': 'second', 'state': last[1]}])
 
     def test_each_body_unit_is_selectable_within_a_bound(self):
         def unit(i):
