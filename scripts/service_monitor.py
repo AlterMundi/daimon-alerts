@@ -236,8 +236,17 @@ def conversation_access(target):
     states = {row['state'] for row in target.get('_conversation_receivers', ())}
     if not states <= CONVERSATION_ACCESS_TRANSIENT_STATES | {'ready'}:
         return reason
-    time.sleep(3)
-    return _conversation_access_once(target)
+    # A Home reached over a slow tunnel (eko, ~3 s per probe) can miss two
+    # probes in a row while staying reachable; confirm twice before reporting.
+    for delay in (4, 8):
+        time.sleep(delay)
+        reason = _conversation_access_once(target)
+        if reason != 'conversation_entry_unavailable':
+            return reason
+        states = {row['state'] for row in target.get('_conversation_receivers', ())}
+        if not states <= CONVERSATION_ACCESS_TRANSIENT_STATES | {'ready'}:
+            return reason
+    return reason
 
 
 def _conversation_access_once(target):
