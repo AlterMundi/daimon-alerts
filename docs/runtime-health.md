@@ -38,7 +38,10 @@ Add only explicitly selected targets to an owner-private observer config:
   Install it through the current host operator route, then extend the existing
   services observer using `--extend-to`; preserve its journal, scope and timer.
   Its one private replaceable observation caches four concurrent checks for
-  at most300seconds. `--fresh` verifies explicit login recovery immediately.
+  at most300seconds. A guest reported `provider_unavailable` is confirmed once
+after 3 seconds, only while the command stays within its budget, so a single
+transient miss does not open an incident. `--fresh` verifies explicit login
+recovery immediately.
   Preserve the selected account; device login requires its account holder when
   the native refresh has been rejected. Retain that actual required action,
   rather than repeatedly attempting refresh or copying a revoked credential.

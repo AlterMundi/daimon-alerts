@@ -57,12 +57,18 @@ print(json.dumps({'state':state}))
 '''
 
 
-def check(name):
+CHECK_SECONDS = 19.0
+# The services observer bounds this whole command to 24 seconds.
+COMMAND_BUDGET = 22
+CONFIRM_DELAY = 3
+
+
+def check(name, timeout=CHECK_SECONDS):
     try:
         result = subprocess.run(['/usr/bin/incus', 'exec', 'dm-' + name, '--',
             'runuser', '-u', 'agent', '--', 'env', 'HOME=/home/agent',
             'CODEX_HOME=/home/agent/.codex', 'python3', '-B', '-'],
-            input=WORKER, capture_output=True, text=True, timeout=19)
+            input=WORKER, capture_output=True, text=True, timeout=timeout)
         if result.returncode == 0 and len(result.stdout) <= 256:
             value = json.loads(result.stdout)
             if set(value) == {'state'} and value['state'] in STATES:
@@ -95,8 +101,17 @@ def observe(directory, fresh=False):
                     and set(cached['states']) == set(NAMES)
                     and all(v in STATES for v in cached['states'].values())):
                 return aggregate(list(cached['states'].values()))
+        started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             states = dict(zip(NAMES, pool.map(check, NAMES)))
+            # One guest briefly missing its provider read recovers within seconds;
+            # confirm such a miss once, within the observer's command budget.
+            retry = [name for name, state in states.items() if state == 'provider_unavailable']
+            remaining = COMMAND_BUDGET - (time.monotonic() - started) - CONFIRM_DELAY
+            if retry and remaining >= 1:
+                time.sleep(CONFIRM_DELAY)
+                states.update(zip(retry, pool.map(
+                    lambda name: check(name, timeout=min(CHECK_SECONDS, remaining)), retry)))
         value = dict(checked_at=now, states=states, model_inputs=0)
         pending = directory / 'current.json.pending'
         pending.write_text(json.dumps(value, sort_keys=True) + '\n')
