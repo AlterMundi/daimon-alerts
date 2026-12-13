@@ -34,6 +34,29 @@ class ProviderHealth(unittest.TestCase):
             self.assertEqual(set(value), {'checked_at', 'states', 'model_inputs'})
             self.assertEqual(value['model_inputs'], 0)
 
+    def test_single_transient_miss_is_confirmed_once(self):
+        answers = {'calipso': ['provider_unavailable', 'healthy']}
+        def fake(name, timeout=children.CHECK_SECONDS):
+            return answers.get(name, ['healthy']).pop(0) if answers.get(name) else 'healthy'
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(children, 'CONFIRM_DELAY', 0), \
+                patch.object(children, 'check', side_effect=fake) as calls:
+            self.assertEqual(children.observe(Path(temporary) / 'state', fresh=True), 'healthy')
+            self.assertEqual(calls.call_count, 5)
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(children, 'CONFIRM_DELAY', 0), \
+                patch.object(children, 'check', return_value='provider_unavailable') as calls:
+            self.assertEqual(children.observe(Path(temporary) / 'state', fresh=True), 'provider_unavailable')
+            self.assertEqual(calls.call_count, 8)
+
+    def test_confirmation_stays_within_command_budget(self):
+        clock = iter([0.0, 21.0])
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(children.time, 'monotonic', lambda: next(clock)), \
+                patch.object(children, 'check', return_value='provider_unavailable') as calls:
+            self.assertEqual(children.observe(Path(temporary) / 'state', fresh=True), 'provider_unavailable')
+            self.assertEqual(calls.call_count, 4)
+
     def test_probe_discards_private_or_unexpected_payload(self):
         target = dict(kind='provider_auth', command=['/operator/adapter'])
         for value, expected in [
