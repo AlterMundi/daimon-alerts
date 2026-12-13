@@ -403,6 +403,14 @@ or invalid reader remains unavailable; no check is weakened. The private record
 retains that observed roster error, retryability and bounded-read outcome.
 This adds no service restart, input replay, provider request or model attention.
 
+The probe keeps one exact signed status request while the peer binding is
+unchanged. The application honours a stale exact request only while its bounded
+RPC retention still journals it; after eviction it closes that read unanswered.
+Only that case (a retained request, failing at `status_send` with
+`daemon_response_truncated`) replaces the retained request with one fresh
+status-only request, retained privately, and reads once more. Every other
+failure keeps its existing classification.
+
 ## Finite Matrix owner repair from an existing Reports task
 
 `scripts/owner_repair.py` is an optional fixed host command for the owning

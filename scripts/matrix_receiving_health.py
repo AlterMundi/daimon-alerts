@@ -232,6 +232,26 @@ def read_status(client, request, process, diagnostic):
     return response, attempt+1
 
 
+def retain_status_request(state, binding, client):
+    request = client.prepare('runtime.status', {'view':'receiving'})
+    raw = json.dumps(dict(binding=binding, request=request)).encode()
+    if len(raw) > 65536:
+        raise ValueError('bounded status request required')
+    temporary = state / 'status-request.tmp'
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+    os.replace(temporary, state / 'status-request.json')
+    return request
+
+
+def evicted_retained_request(error, diagnostic):
+    """A retained read the application no longer journals is closed unanswered."""
+    return (diagnostic.get('stage') == 'status_send'
+            and type(error).__name__ == 'ClientError'
+            and error.args == ('daemon_response_truncated',))
+
+
 def acquire_probe_lock(lock):
     # An overlapping operator read is not evidence that Matrix is down.
     deadline = time.monotonic() + 1.5
@@ -293,21 +313,21 @@ def inspect(config, diagnostic=None):
         diagnostic['stage'] = 'status_request'
         path = state / 'status-request.json'
         previous = json.loads(regular(path, uid=os.getuid())) if path.exists() else None
-        if previous is not None and previous['binding'] == binding:
-            request = previous['request']
-        else:
-            request = client.prepare('runtime.status', {'view':'receiving'})
-            raw = json.dumps(dict(binding=binding, request=request)).encode()
-            if len(raw) > 65536:
-                raise ValueError('bounded status request required')
-            temporary = state / 'status-request.tmp'
-            fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(raw); stream.flush(); os.fsync(stream.fileno())
-            os.replace(temporary, path)
+        retained = previous is not None and previous['binding'] == binding
+        request = (previous['request'] if retained
+                   else retain_status_request(state, binding, client))
         if request['method'] != 'runtime.status' or request['params'] != {'view':'receiving'}:
             raise ValueError('status-only request required')
-        response, status_reads = read_status(client, request, process, diagnostic)
+        try:
+            response, status_reads = read_status(client, request, process, diagnostic)
+        except Exception as error:
+            if not (retained and evicted_retained_request(error, diagnostic)):
+                raise
+            # The application keeps exact stale requests only for its bounded
+            # RPC retention. Once evicted, the retained read is refused at the
+            # transport. Replace it with one fresh status-only read, once.
+            request = retain_status_request(state, binding, client)
+            response, status_reads = read_status(client, request, process, diagnostic)
         diagnostic['stage'] = 'listener_check'
         check_local_health(config, cfg.capability.descriptor, process['pid'], time.time_ns()//1_000_000)
         diagnostic['stage'] = 'process_verify'
