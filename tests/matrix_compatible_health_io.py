@@ -104,4 +104,27 @@ class UnavailableRosterTests(unittest.TestCase):
                 self.assertEqual(count,1)
             self.assertEqual(len(calls),1)
 
+
+class EvictedRetainedRequestTests(unittest.TestCase):
+    def test_only_unanswered_retained_send_is_rotated(self):
+        class ClientError(RuntimeError): pass
+        truncated=ClientError('daemon_response_truncated')
+        self.assertTrue(m.evicted_retained_request(truncated,{'stage':'status_send'}))
+        for error,stage in ((truncated,'response_authentication'),
+                (ClientError('invalid_json_document'),'status_send'),
+                (TimeoutError(),'status_send'),(ValueError('process changed'),'status_send')):
+            self.assertFalse(m.evicted_retained_request(error,{'stage':stage}))
+
+    def test_fresh_request_is_retained_privately(self):
+        import tempfile,json,os,stat
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            state=Path(root)
+            class Client:
+                def prepare(_,method,params): return dict(method=method,params=params,nonce='n')
+            request=m.retain_status_request(state,{'b':1},Client())
+            saved=json.loads((state/'status-request.json').read_text())
+            self.assertEqual(saved,dict(binding={'b':1},request=request))
+            self.assertEqual(stat.S_IMODE(os.stat(state/'status-request.json').st_mode)&0o077,0)
+
 if __name__ == '__main__': unittest.main()
