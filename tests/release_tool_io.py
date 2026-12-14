@@ -86,6 +86,39 @@ class Releases(unittest.TestCase):
         last = json.loads((self.releases/'history.jsonl').read_text().splitlines()[-1])
         self.assertEqual(last['outcome'], 'rolled_back')
 
+    def test_core_from_reuses_a_verified_core_only_when_core_inputs_are_unchanged(self):
+        self.build(1)
+        core = self.releases/'alerts-2026.12.07.1'/'daimon-alerts'
+        source = self.releases/'alerts-2026.12.07.1'
+        meta = json.loads((source/'release.json').read_text())
+        source.chmod(0o700); (source/'release.json').chmod(0o600)
+        core.write_bytes(b'fictional core\n'); core.chmod(0o500)
+        meta['files']['daimon-alerts'] = alerts_release.digest(core)
+        (source/'release.json').write_text(json.dumps(meta))
+        source.chmod(0o500)
+        run('--releases', self.releases, 'build', 'alerts-2026.12.07.2', '--repo', self.repo,
+            '--branch', 'main', '--core-from', 'alerts-2026.12.07.1')
+        built = self.releases/'alerts-2026.12.07.2'
+        self.assertEqual((built/'daimon-alerts').read_bytes(), b'fictional core\n')
+        reused = json.loads((built/'release.json').read_text())
+        self.assertEqual(reused['core_from']['tag'], 'alerts-2026.12.07.1')
+        self.assertEqual(reused['files']['daimon-alerts'], meta['files']['daimon-alerts'])
+        run('--releases', self.releases, 'select', 'alerts-2026.12.07.2')
+        # A changed core input refuses reuse.
+        (self.repo/'src').mkdir()
+        (self.repo/'src'/'main.rs').write_text('fn main() {}\n')
+        self.git('add', '-A'); self.git('commit', '-q', '-m', 'core'); self.git('tag', 'alerts-2026.12.07.4')
+        with self.assertRaises(SystemExit):
+            run('--releases', self.releases, 'build', 'alerts-2026.12.07.4', '--repo', self.repo,
+                '--branch', 'main', '--core-from', 'alerts-2026.12.07.1')
+        self.assertFalse((self.releases/'alerts-2026.12.07.4').exists())
+        # A tampered source core refuses reuse.
+        core.chmod(0o700); core.write_bytes(b'tampered\n')
+        with self.assertRaises(SystemExit):
+            run('--releases', self.releases, 'build', 'alerts-2026.12.07.3', '--repo', self.repo,
+                '--branch', 'main', '--core-from', 'alerts-2026.12.07.1')
+        self.assertFalse((self.releases/'alerts-2026.12.07.3').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -247,7 +247,11 @@ Reconcile later external sends before any action. Producer journals stay intact.
 Releases come only from `alerts-YYYY.MM.DD.N` tags on main. `scripts/alerts_release.py`
 builds one immutable directory per tag under the operator releases root (the
 tag's `scripts/`, optionally the core executable built from the same tag with
-`--cargo`, and `release.json` with the commit and every file's SHA256), then
+`--cargo`, and `release.json` with the commit and every file's SHA256). When no
+core input changed since a built release (only `scripts/`, `tests/`, `docs/`,
+`deploy/` or `.github/`), `--core-from TAG` instead copies that release's
+verified core executable and records its tag, commit and SHA256 under
+`core_from`, so a script-only release needs no new Rust build. Then
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
 switch; a failed check restores the previous release. `rollback` swaps back,
