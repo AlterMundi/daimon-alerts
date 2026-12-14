@@ -415,13 +415,17 @@ review gap. A subsequent quiet cycle may retain an earlier classified packet as
 qualification. Having no new dialogue is normal: a caught-up, fully captured
 cycle with no eligible input is healthy when the probe can also verify the
 paired source. For that, the paired profile's `conversation_db` registry must
-show the enrolled conversation's latest turn on the bound native thread
-(`binding.json` `selected_session_id`). A latest turn on any other native
-thread, for example after the general conversation moved to another harness,
-is `dmk_review_source_moved` (error): paired review reads only the bound
-thread, so new dialogue is not reviewed. It applies even when earlier packets
-were classified. Without a registry and binding the probe can read (it never
-creates journal files in the owner store), a quiet cycle stays the
+show the enrolled conversation's latest turn on a captured native thread:
+the bound Codex thread (`binding.json` `selected_session_id`) or a Claude
+session the owner explicitly selected with `paired_sleep.py select-claude`
+(the session ids in the paired state's `claude-binding.json`). A latest turn on
+any other native thread, for example after the general conversation moved to
+another harness without a selection, is `dmk_review_source_moved` (error):
+paired review reads only captured threads, so new dialogue is not reviewed. It
+applies even when earlier packets were classified. A fresh paired or worker
+receipt blocked with DMK's `native_source_unselected` reason maps to the same
+error. Without a registry and bindings the probe can read (it never creates
+journal files in the owner store), a quiet cycle stays the
 `dmk_review_no_eligible_input` warning. When that worker selects periodic
 backups, its same-cycle receipt must also report current protection and at
 least one verified baseline.

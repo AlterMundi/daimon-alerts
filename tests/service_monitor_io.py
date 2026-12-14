@@ -44,6 +44,8 @@ class Probes(unittest.TestCase):
             (dict(sleep_triage=dict(state='pending')), phases, 'dmk_review_unconfirmed'),
             (dict(sleep_triage=dict(state='caught_up')), phases, 'healthy'),
             (dict(sleep_triage=dict(state='blocked')), phases, 'dmk_review_sleep_blocked'),
+            (dict(sleep_triage=dict(state='blocked', reason_code='native_source_unselected')),
+             phases, 'dmk_review_source_moved'),
             (dict(), dict(phases, capture=dict(state='deferred',
                    reason_code='source_context_budget_exceeded')), 'dmk_review_source_context_limited'),
             (dict(), dict(phases, capture=dict(state='pending',
@@ -140,19 +142,36 @@ class Probes(unittest.TestCase):
 
         now = int(time.time())
         bound, moved = 'bound-native-thread', 'other-native-thread'
+        claude, other = 'selected-claude-session', 'unselected-claude-session'
         cases = [
-            ([bound], 0, False, 'healthy'),
-            ([bound, moved], 0, False, 'dmk_review_source_moved'),
-            ([bound, moved], 1, False, 'dmk_review_source_moved'),
-            ([moved, bound], 0, False, 'healthy'),
-            ([], 0, False, 'healthy'),
-            ([bound], 0, True, 'healthy'),
-            ([bound, moved], 0, True, 'dmk_review_source_moved'),
+            ([bound], 0, False, None, 'healthy'),
+            ([bound, moved], 0, False, None, 'dmk_review_source_moved'),
+            ([bound, moved], 1, False, None, 'dmk_review_source_moved'),
+            ([moved, bound], 0, False, None, 'healthy'),
+            ([], 0, False, None, 'healthy'),
+            ([bound], 0, True, None, 'healthy'),
+            ([bound, moved], 0, True, None, 'dmk_review_source_moved'),
+            # An explicit Claude selection captures its listed sessions only.
+            ([bound, claude], 0, False, [claude], 'healthy'),
+            ([bound, claude], 0, True, [claude], 'healthy'),
+            ([claude, bound], 0, False, [claude], 'healthy'),
+            ([bound, claude, other], 0, False, [claude], 'dmk_review_source_moved'),
+            ([bound, claude], 0, False, [], 'dmk_review_source_moved'),
+            # An unreadable selection cannot verify the source: existing warning.
+            ([bound, claude], 0, False, 'malformed', 'dmk_review_no_eligible_input'),
+            ([bound, claude], 0, False, [None], 'dmk_review_no_eligible_input'),
         ]
-        for threads, classified, live, expected in cases:
-            with self.subTest(threads=threads, classified=classified, live=live), \
+        for threads, classified, live, selection, expected in cases:
+            with self.subTest(threads=threads, classified=classified, live=live, selection=selection), \
                     tempfile.TemporaryDirectory() as directory:
                 state = Path(directory)
+                if selection is not None:
+                    (state/'claude-binding.json').write_text(json.dumps(
+                        dict(schema='dmk.paired-claude-selection/v1', sessions='malformed')
+                        if selection == 'malformed' else
+                        dict(schema='dmk.paired-claude-selection/v1', receipt_sha256='0'*64,
+                             sessions=[dict(session_id=item, first_turn=1, transcript='/private')
+                                       for item in selection])))
                 registry = state/'native.sqlite3'
                 con = sqlite3.connect(registry)
                 con.execute('PRAGMA journal_mode=WAL')
@@ -200,6 +219,39 @@ class Probes(unittest.TestCase):
                     # A closed owner store gains no journal files from the observer.
                     self.assertEqual(sorted(path.name for path in state.glob('native.sqlite3*')),
                                      ['native.sqlite3'])
+
+    def test_paired_run_blocked_on_unselected_native_source_is_source_moved(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import time
+        from dmk_lifecycle_probe import CHECK
+
+        now = int(time.time())
+        for reason, expected in (('native_source_unselected', 'dmk_review_source_moved'),
+                                 ('observation_unreadable', 'dmk_review_sleep_blocked')):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                profile = state/'paired.json'
+                profile.write_text(json.dumps(dict(state_dir=directory)))
+                (state/'receiving.json').write_text(json.dumps(dict(
+                    state='blocked', reason_code=reason, alert_id='fictional-alert')))
+                (state/'worker-status.json').write_text(json.dumps(dict(
+                    schema='hmk.worker-status/v1', owner='paired-sleep', updated_ns=now*10**9)))
+                commands = [
+                    Mock(stdout='LoadState=not-found\nActiveState=inactive\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=active\n'
+                                f'Triggers=dmk-paired-sleep.service\nLastTriggerUSec={now-5}\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=failed\nResult=exit-code\n'
+                                f'ExecMainStartTimestamp={now-3}\n'
+                                f'ExecStart={{ argv[]=/program --profile {profile} ; }}\n'),
+                ]
+                output = StringIO()
+                with (patch('sys.argv', ['probe', 'system']),
+                      patch('subprocess.run', side_effect=commands),
+                      patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                      redirect_stdout(output)):
+                    exec(CHECK, {})
+                self.assertEqual(json.loads(output.getvalue())['state'], expected)
 
     def test_supervised_pair_does_not_inherit_old_scope_or_empty_run_as_health(self):
         from contextlib import redirect_stdout

@@ -16,6 +16,11 @@ import sys
 import time
 from pathlib import Path
 
+# DMK blocks a paired run with this reason when the enrolled entry continues
+# on a native session that neither its Codex binding nor its Claude selection
+# captures.
+UNSELECTED = 'native_source_unselected'
+
 def properties(unit, *keys):
     result = subprocess.run(
         ['systemctl', *(['--user'] if sys.argv[1] == 'user' else []), 'show',
@@ -55,6 +60,22 @@ def paired_source(profile):
     except FileNotFoundError:
         return 'unknown'
     bound = config['binding']['selected_session_id']
+    # An explicit Claude selection (DMK paired_claude select-claude) captures
+    # the entry's selected Claude sessions too. Only their ids are read here;
+    # DMK itself verifies the selection against its retained receipt.
+    captured = {bound}
+    try:
+        selection = read(Path(profile['state_dir']) / 'claude-binding.json')
+    except FileNotFoundError:
+        selection = None
+    if selection is not None:
+        try:
+            sessions = [item['session_id'] for item in selection['sessions']]
+        except (KeyError, TypeError):
+            return 'unknown'
+        if not all(type(item) is str and item for item in sessions):
+            return 'unknown'
+        captured.update(sessions)
     registry = Path(profile['conversation_db']).resolve(strict=True)
     # Never create journal files as the observing account inside the owner's
     # store: read a live WAL through its existing files, or a closed store as
@@ -72,7 +93,7 @@ def paired_source(profile):
             (bound, config['human_id'])).fetchone()
     finally:
         con.close()
-    return 'moved' if row is not None and row[0] != bound else 'current'
+    return 'moved' if row is not None and row[0] not in captured else 'current'
 
 
 def classified_evidence(state, triage, profile):
@@ -136,6 +157,8 @@ def paired_review():
     backup = receipt.get('backup', {})
     if fresh and 'backup_profile' in profile and backup.get('state') == 'failed':
         return 'dmk_review_incomplete'
+    if fresh and receipt.get('state') == 'blocked' and receipt.get('reason_code') == UNSELECTED:
+        return 'dmk_review_source_moved'
     if job.get('Result') != 'success' or (fresh and receipt.get('state') == 'blocked'):
         return 'dmk_review_sleep_blocked'
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
@@ -177,6 +200,8 @@ def classify():
         for phase in [*phases, sleep]
     ):
         return 'dmk_review_dispatch_unresolved'
+    if sleep.get('state') == 'blocked' and sleep.get('reason_code') == UNSELECTED:
+        return 'dmk_review_source_moved'
     if any(
         phase.get('state') in ('pending', 'deferred')
         and phase.get('reason_code') == 'source_context_budget_exceeded'
