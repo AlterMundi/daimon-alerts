@@ -131,6 +131,76 @@ class Probes(unittest.TestCase):
                         exec(CHECK, {})
                     self.assertEqual(json.loads(output.getvalue())['state'], expected)
 
+    def test_quiet_paired_cycle_is_healthy_only_on_its_bound_native_thread(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import sqlite3
+        import time
+        from dmk_lifecycle_probe import CHECK
+
+        now = int(time.time())
+        bound, moved = 'bound-native-thread', 'other-native-thread'
+        cases = [
+            ([bound], 0, False, 'healthy'),
+            ([bound, moved], 0, False, 'dmk_review_source_moved'),
+            ([bound, moved], 1, False, 'dmk_review_source_moved'),
+            ([moved, bound], 0, False, 'healthy'),
+            ([], 0, False, 'healthy'),
+            ([bound], 0, True, 'healthy'),
+            ([bound, moved], 0, True, 'dmk_review_source_moved'),
+        ]
+        for threads, classified, live, expected in cases:
+            with self.subTest(threads=threads, classified=classified, live=live), \
+                    tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                registry = state/'native.sqlite3'
+                con = sqlite3.connect(registry)
+                con.execute('PRAGMA journal_mode=WAL')
+                con.executescript(
+                    'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
+                    'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
+                    ' from_user_id INTEGER, native_thread_id TEXT);')
+                con.execute('INSERT INTO sessions VALUES (1, ?)', (bound,))
+                con.executemany('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
+                                ' VALUES (1, 7, ?)', [(thread,) for thread in threads])
+                con.execute('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
+                            ' VALUES (1, 7, NULL)')
+                con.commit()
+                if not live:
+                    con.close()
+                    self.assertFalse(Path(str(registry) + '-wal').exists())
+                (state/'binding.json').write_text(json.dumps(dict(
+                    human_id=7, binding=dict(selected_session_id=bound))))
+                profile = state/'paired.json'
+                profile.write_text(json.dumps(dict(state_dir=directory, conversation_db=str(registry))))
+                triage = dict(state='caught_up', classified_pages=classified, completed_pages=classified)
+                (state/'receiving.json').write_text(json.dumps(dict(
+                    state='caught_up', capture_complete=True, triage=triage)))
+                (state/'worker-status.json').write_text(json.dumps(dict(
+                    schema='hmk.worker-status/v1', owner='paired-sleep',
+                    updated_ns=now*10**9, sleep_triage=triage)))
+                commands = [
+                    Mock(stdout='LoadState=not-found\nActiveState=inactive\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=active\n'
+                                f'Triggers=dmk-paired-sleep.service\nLastTriggerUSec={now-5}\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=inactive\nResult=success\n'
+                                f'ExecMainStartTimestamp={now-3}\n'
+                                f'ExecStart={{ argv[]=/program --profile {profile} ; }}\n'),
+                ]
+                output = StringIO()
+                with (patch('sys.argv', ['probe', 'system']),
+                      patch('subprocess.run', side_effect=commands),
+                      patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                      redirect_stdout(output)):
+                    exec(CHECK, {})
+                self.assertEqual(json.loads(output.getvalue())['state'], expected)
+                if live:
+                    con.close()
+                else:
+                    # A closed owner store gains no journal files from the observer.
+                    self.assertEqual(sorted(path.name for path in state.glob('native.sqlite3*')),
+                                     ['native.sqlite3'])
+
     def test_supervised_pair_does_not_inherit_old_scope_or_empty_run_as_health(self):
         from contextlib import redirect_stdout
         from io import StringIO
