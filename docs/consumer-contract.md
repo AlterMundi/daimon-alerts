@@ -1,6 +1,9 @@
 # Daimon Alerts consumer contract
 
-Contract: `daimon-alerts/v1`. All representations are UTF-8 JSON. The accompanying
+Contract: `daimon-alerts/v1`, revision 1.1. Revision 1.1 is an additive minor
+revision of v1: the wire `schema` value stays `daimon-alerts/v1`, every v1 request
+remains valid and means the same, and receivers that never send `withheld` see
+no new values (see "Revision 1.1: withheld" below). All representations are UTF-8 JSON. The accompanying
 JSON schemas freeze closed request/response objects. Unix times are integer
 seconds UTC; producer revision is a positive 64-bit integer. The service has no
 paid work, goal, model, provider-switch or processing-recovery endpoint.
@@ -29,6 +32,7 @@ scopes. Receiving scope and incident provenance cannot change after acceptance.
 | Method and path | Input | Success |
 | --- | --- | --- |
 | GET /v1/status | none | Status (200) |
+| GET /v1/contract | none | Contract (200; revision 1.1, a pre-1.1 service returns 404) |
 | PUT /v1/incidents/{producer_id}/{incident_id} | IncidentInput | Acceptance (201 first, 200 update/replay) |
 | GET /v1/incidents | optional producer_id, processing_state, cursor, limit | IncidentPage (200) |
 | GET /v1/incidents/{producer_id}/{incident_id} | none | Incident (200) |
@@ -43,7 +47,7 @@ Collections are ascending creation order, bounded and not snapshot-isolated.
 Concurrent insertion appears on subsequent pages. Retention can remove old resolved
 incidents; applications needing archival evidence keep their own safe receipt.
 Incident filtering accepts `open` or `resolved`. Delivery filtering accepts `pending`,
-`uncertain`, `delivered`, `failed`; absent filter includes all. Adapter filtering
+`uncertain`, `delivered`, `failed`, `withheld`; absent filter includes all. Adapter filtering
 must be within the authenticated adapter association.
 
 Request bodies are limited to 16 KiB. Unknown fields and invalid shapes return 400,
@@ -91,13 +95,48 @@ response therefore sacrifices dispatch availability to prevent a duplicate send.
 Claim IDs are scoped to a delivery; the first adapter actor owns the attempt.
 No lease expiration, restart, read or reconnect grants a second send.
 
-ReceiptInput contains `request_id`, outcome (`delivered`, `uncertain`, `failed`),
-optional safe opaque `message_ref` and `destination_ref`. `delivered` requires both
+ReceiptInput contains `request_id`, outcome (`delivered`, `uncertain`, `failed`,
+`withheld`), optional safe opaque `message_ref` and `destination_ref`. `delivered` requires both
 references and represents external API acceptance, never human reading. Only the
 claim's authenticated actor/adapter can record its receipt. Exact receipt replay
 is idempotent. An uncertain receipt can be reconciled to delivered/failed; a final
 receipt cannot change. Failed means definitively not accepted but never authorizes
 a retry. A new recovery protocol would require a separately versioned operation.
+
+### Revision 1.1: withheld
+
+`withheld` is a final receipt outcome and delivery state for a notice the receiver
+deliberately decided not to send (for example a silent resolution, or an incident
+resolved within the receiver's grace period). It is not a failure: no external
+send was attempted. A withheld receipt is
+`{"request_id", "outcome": "withheld", "withheld_reason"}`; `withheld_reason` is
+required, is a bounded safe code matching `^[a-z][a-z0-9_]{0,63}$` (e.g.
+`resolution_silent`, `resolved_within_grace`, `already_resolved`,
+`daimon_handles`), never free text, and is the receiver's own vocabulary.
+`message_ref`/`destination_ref` are rejected with it, and `withheld_reason` is
+rejected on any other outcome (400 `invalid_request`). Like delivered/failed it
+can follow `uncertain`, is never re-dispatchable, exact replay is idempotent and
+any different receipt returns 409 `receipt_conflict`.
+
+Delivery-health accounting counts only `failed` as a failed delivery; `withheld`
+is counted separately and never as a failure.
+
+Discovery: `GET /v1/contract` (grant `status`) returns `Contract` with
+`contract_revision` (`"1.1"`), `receipt_outcomes` and `delivery_states`. A
+receiver sends `withheld` only after that response lists it. A pre-1.1 service
+answers 404 `not_found`; the receiver then keeps the v1 behaviour (`failed` with
+no references) and records the real reason locally. Pre-1.1 `failed` receipts
+from such receivers remain accepted unchanged and are not backfilled.
+
+Compatibility: Status, Claim and existing responses keep their v1 shape. Only a
+delivery that actually received a `withheld` receipt carries the new state, so a
+consumer pinned to the v1 closed schema keeps working until some receiver sends
+`withheld`. Every consumer that reads deliveries or incidents (which embed
+deliveries) must adopt the revision 1.1 schema before any receiver starts
+sending `withheld`. Service storage migrates to SQLite `user_version` 2 on first
+start (deliveries table rebuilt to admit `withheld`, rows and sequence
+preserved); a pre-1.1 binary refuses version 2, so a service rollback requires
+restoring a pre-upgrade backup.
 
 Acknowledgment is keyed by authenticated actor and request_id under the incident.
 Replay returns its original time, including after resolution. Another actor's same
@@ -137,5 +176,6 @@ an isolated temporary database and privately generated development credentials.
 The process prints only the directory reference. Source `client.env` there to
 load credential references; no credentials are printed. `fixtures/` contains
 fictional open/resolved projections and success/denial/stale/conflict/unavailable/
-uncertain examples. These are protocol examples, not production delivery evidence.
+uncertain examples, plus revision 1.1 `contract`, `withheld` (Delivery after a
+withheld receipt) and `receipt_conflict` examples. These are protocol examples, not production delivery evidence.
 Run `python3 tests/http_contract.py` for executable HTTP/process acceptance.

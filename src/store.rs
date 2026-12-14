@@ -42,12 +42,19 @@ impl Store {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
         let version: i64 = con.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             return Err(Error(500, "internal_error"));
         }
-        if version == 0 {
+        // Each migration commits atomically with its user_version, so an
+        // interrupted upgrade leaves the previous schema and data intact.
+        if version < 1 {
             let tx = con.transaction()?;
             tx.execute_batch(include_str!("../schemas/001.sql"))?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            let tx = con.transaction()?;
+            tx.execute_batch(include_str!("../schemas/002.sql"))?;
             tx.commit()?;
         }
         Ok(Self {
@@ -86,6 +93,14 @@ impl Store {
         let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = match (method, parts.as_slice()) {
             ("GET", ["v1", "status"]) => self.status(&tx, actor),
+            ("GET", ["v1", "contract"]) => {
+                // Additive capability discovery: a pre-1.1 service answers 404.
+                require(actor.grant("status"), "forbidden")?;
+                Ok((
+                    200,
+                    json!({"schema":SCHEMA,"contract_revision":CONTRACT_REVISION,"receipt_outcomes":RECEIPT_OUTCOMES,"delivery_states":DELIVERY_STATES}),
+                ))
+            }
             ("PUT", ["v1", "incidents", producer, incident]) => {
                 self.upsert(&tx, actor, producer, incident, decode(body)?)
             }
@@ -391,9 +406,10 @@ impl Store {
         let (limit, cursor) = Self::bounds(&page)?;
         if page.producer_id.is_some()
             || page.processing_state.is_some()
-            || page.state.as_ref().is_some_and(|v| {
-                !["pending", "uncertain", "delivered", "failed"].contains(&v.as_str())
-            })
+            || page
+                .state
+                .as_ref()
+                .is_some_and(|v| !DELIVERY_STATES.contains(&v.as_str()))
         {
             return Err(Error(400, "invalid_request"));
         }
@@ -576,5 +592,275 @@ impl Store {
             return Err(Error(500, "internal_error"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(database: &Path) -> Config {
+        serde_json::from_value(json!({
+            "database": database.to_str().unwrap(), "listen": "127.0.0.1:0",
+            "freshness_seconds": 60, "max_incidents": 100, "retention_seconds": 600,
+            "actors": [{"actor_id": "receiver", "token_sha256": "a".repeat(64),
+                "producers": ["fictional-hmk"], "scopes": ["fictional-human"],
+                "adapters": ["fictional-telegram"],
+                "grants": ["status", "publish", "read", "deliver"]}],
+            "routes": [{"receiving_scope": "fictional-human", "adapter_id": "fictional-telegram"}]
+        }))
+        .unwrap()
+    }
+    fn projection(incident: &str) -> Value {
+        let mut value: Value = serde_json::from_str(include_str!("../fixtures/open.json")).unwrap();
+        value["incident_id"] = json!(incident);
+        value["source_at"] = json!(now());
+        value["updated_at"] = json!(now());
+        value
+    }
+    fn call(
+        store: &Store,
+        method: &str,
+        path: &str,
+        page: Page,
+        body: Value,
+    ) -> Result<(u16, Value)> {
+        let actor = store.config.actors[0].clone();
+        let body = if body.is_null() {
+            vec![]
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        };
+        store.handle(&actor, method, path, page, &body)
+    }
+    fn pending_claimed(store: &Store, incident: &str, request: &str) -> String {
+        call(
+            store,
+            "PUT",
+            &format!("/v1/incidents/fictional-hmk/{incident}"),
+            Page::default(),
+            projection(incident),
+        )
+        .unwrap();
+        let page = Page {
+            state: Some("pending".into()),
+            ..Page::default()
+        };
+        let items = call(store, "GET", "/v1/deliveries", page, Value::Null)
+            .unwrap()
+            .1["items"]
+            .clone();
+        let id = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["incident_id"] == incident)
+            .unwrap()["delivery_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let claim = call(
+            store,
+            "POST",
+            &format!("/v1/deliveries/{id}/claim"),
+            Page::default(),
+            json!({"request_id": request}),
+        )
+        .unwrap()
+        .1;
+        assert_eq!(claim["dispatch_allowed"], true);
+        id
+    }
+
+    #[test]
+    fn withheld_receipt_is_final_idempotent_and_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(config(&dir.path().join("state.sqlite"))).unwrap();
+        let contract = call(&store, "GET", "/v1/contract", Page::default(), Value::Null)
+            .unwrap()
+            .1;
+        assert_eq!(contract["contract_revision"], "1.1");
+        assert!(
+            contract["receipt_outcomes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("withheld"))
+        );
+        let id = pending_claimed(&store, "held-1", "attempt-1");
+        let path = format!("/v1/deliveries/{id}/receipt");
+        let receipt = json!({"request_id": "attempt-1", "outcome": "withheld", "withheld_reason": "resolution_silent"});
+        for invalid in [
+            json!({"request_id": "attempt-1", "outcome": "withheld"}),
+            json!({"request_id": "attempt-1", "outcome": "withheld", "withheld_reason": "Resolution silent"}),
+            json!({"request_id": "attempt-1", "outcome": "withheld", "withheld_reason": "x".repeat(65)}),
+            json!({"request_id": "attempt-1", "outcome": "withheld", "withheld_reason": "held", "message_ref": "m"}),
+            json!({"request_id": "attempt-1", "outcome": "failed", "withheld_reason": "held"}),
+        ] {
+            assert_eq!(
+                call(&store, "PUT", &path, Page::default(), invalid)
+                    .unwrap_err()
+                    .1,
+                "invalid_request"
+            );
+        }
+        let first = call(&store, "PUT", &path, Page::default(), receipt.clone()).unwrap();
+        assert_eq!(first.1["state"], "withheld");
+        assert_eq!(first.1["receipt"], receipt);
+        assert_eq!(
+            call(&store, "PUT", &path, Page::default(), receipt.clone()).unwrap(),
+            first
+        );
+        for different in [
+            json!({"request_id": "attempt-1", "outcome": "withheld", "withheld_reason": "already_resolved"}),
+            json!({"request_id": "attempt-1", "outcome": "failed"}),
+        ] {
+            assert_eq!(
+                call(&store, "PUT", &path, Page::default(), different)
+                    .unwrap_err()
+                    .1,
+                "receipt_conflict"
+            );
+        }
+        // Never re-dispatchable.
+        let claim = call(
+            &store,
+            "POST",
+            &format!("/v1/deliveries/{id}/claim"),
+            Page::default(),
+            json!({"request_id": "attempt-2"}),
+        )
+        .unwrap()
+        .1;
+        assert_eq!(
+            (claim["dispatch_allowed"].clone(), claim["state"].clone()),
+            (json!(false), json!("withheld"))
+        );
+        // Filters keep withheld and failed apart.
+        let failed = pending_claimed(&store, "failed-1", "attempt-3");
+        call(
+            &store,
+            "PUT",
+            &format!("/v1/deliveries/{failed}/receipt"),
+            Page::default(),
+            json!({"request_id": "attempt-3", "outcome": "failed"}),
+        )
+        .unwrap();
+        for (state, expected) in [("withheld", &id), ("failed", &failed)] {
+            let page = Page {
+                state: Some(state.into()),
+                ..Page::default()
+            };
+            let items = call(&store, "GET", "/v1/deliveries", page, Value::Null)
+                .unwrap()
+                .1["items"]
+                .clone();
+            assert_eq!(
+                items
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d["delivery_id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [expected.as_str()]
+            );
+        }
+        // An uncertain receipt can still be reconciled to withheld.
+        let uncertain = pending_claimed(&store, "held-2", "attempt-4");
+        let path = format!("/v1/deliveries/{uncertain}/receipt");
+        call(
+            &store,
+            "PUT",
+            &path,
+            Page::default(),
+            json!({"request_id": "attempt-4", "outcome": "uncertain"}),
+        )
+        .unwrap();
+        let held = call(&store, "PUT", &path, Page::default(), json!({"request_id": "attempt-4", "outcome": "withheld", "withheld_reason": "daimon_handles"})).unwrap();
+        assert_eq!(held.1["state"], "withheld");
+    }
+
+    #[test]
+    fn version_one_database_migrates_preserving_rows_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let receipt = r#"{"request_id":"attempt-1","outcome":"failed"}"#;
+        {
+            let con = Connection::open(&path).unwrap();
+            con.execute_batch(include_str!("../schemas/001.sql"))
+                .unwrap();
+            con.execute("INSERT INTO incidents(producer,incident,scope,state,projection,accepted_at) VALUES('fictional-hmk','old','fictional-human','open','{}',1)", []).unwrap();
+            for (id, state, request, rec) in [
+                ("d1", "pending", None, None),
+                ("d2", "failed", Some("attempt-1"), Some(receipt)),
+                ("d3", "uncertain", Some("attempt-2"), None),
+                ("d4", "delivered", None, None),
+            ] {
+                con.execute("INSERT INTO deliveries(id,producer,incident,scope,adapter,created_at,state,projection,request,claimed_by,claimed_at,receipt) VALUES(?,'fictional-hmk','old','fictional-human','fictional-telegram',1,?,'{}',?,'receiver',2,?)", params![id, state, request, rec]).unwrap();
+            }
+            con.execute("DELETE FROM deliveries WHERE id='d4'", [])
+                .unwrap();
+        }
+        let dump = |con: &Connection| -> Vec<Vec<Option<String>>> {
+            let mut stmt = con.prepare("SELECT seq,id,producer,incident,scope,adapter,created_at,state,projection,request,claimed_by,claimed_at,receipt FROM deliveries ORDER BY seq").unwrap();
+            stmt.query_map([], |r| {
+                (0..13)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| Some(format!("{v:?}")))
+                    })
+                    .collect()
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        let before = dump(&Connection::open(&path).unwrap());
+        for _ in 0..2 {
+            let store = Store::open(config(&path)).unwrap();
+            let con = store.connection.lock().unwrap();
+            assert_eq!(
+                con.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(dump(&con), before);
+            assert_eq!(
+                con.query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name='deliveries'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                4
+            );
+            assert_eq!(
+                con.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                con.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name='deliveries_scope_adapter_seq'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+        // The rebuilt constraint admits withheld; the retained uncertain claim still resolves.
+        let store = Store::open(config(&path)).unwrap();
+        let held = call(&store, "PUT", "/v1/deliveries/d3/receipt", Page::default(), json!({"request_id": "attempt-2", "outcome": "withheld", "withheld_reason": "open_notice_not_shown"})).unwrap();
+        assert_eq!(held.1["state"], "withheld");
+        let con = store.connection.lock().unwrap();
+        assert!(
+            con.execute("UPDATE deliveries SET state='bogus' WHERE id='d1'", [])
+                .is_err()
+        );
+        let next: i64 = {
+            con.execute("INSERT INTO deliveries(id,producer,incident,scope,adapter,created_at,state,projection) VALUES('d5','fictional-hmk','old','fictional-human','fictional-telegram',1,'pending','{}')", []).unwrap();
+            con.last_insert_rowid()
+        };
+        assert_eq!(next, 5);
     }
 }

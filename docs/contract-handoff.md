@@ -4,6 +4,7 @@ Published consumer contract and executable fictional runtime:
 - `docs/consumer-contract.md`
 - `schemas/daimon-alerts-v1.json`
 - `fixtures/{open,resolved,success,denial,stale,conflict,unavailable,uncertain}.json`
+  (revision 1.1 adds `fixtures/{contract,withheld,receipt_conflict}.json`)
 - `scripts/fixture_server.py` (uses compiled Rust/SQLite core; generated private
   development credentials, isolated temporary state)
 - `tests/http_contract.py` (five real process/HTTP tests; all responses checked

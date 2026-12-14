@@ -62,6 +62,7 @@ class Contract(unittest.TestCase):
             value=json.loads(response.read())
             if response.status>=400: shape='Error'
             elif path.startswith('/v1/status') or path.startswith('/v1/observers'): shape='Status'
+            elif path.startswith('/v1/contract'): shape='Contract'
             elif '/acknowledgments/' in path: shape='Acknowledgment'
             elif path.endswith('/claim'): shape='Claim'
             elif path.endswith('/receipt'): shape='Delivery'
@@ -111,6 +112,26 @@ class Contract(unittest.TestCase):
             self.assertEqual(self.call('PUT',path+'/receipt',dict(receipt,outcome='failed'))[1]['error'],'receipt_conflict')
             self.assertEqual(self.call('GET',self.incident)[1]['projection']['processing_state'],'open')
         finally: second.terminate(); second.communicate(timeout=5)
+    def test_withheld_receipt_is_final_idempotent_and_advertised(self):
+        contract=self.call('GET','/v1/contract')[1]
+        self.assertEqual(contract['contract_revision'],'1.1'); self.assertIn('withheld',contract['receipt_outcomes'])
+        self.publish(); delivery=self.pending()[0]['delivery_id']; path=f'/v1/deliveries/{delivery}'
+        self.assertTrue(self.call('POST',path+'/claim',{'request_id':'held-001'})[1]['dispatch_allowed'])
+        receipt=dict(request_id='held-001',outcome='withheld',withheld_reason='resolution_silent')
+        for invalid in (dict(receipt,withheld_reason=None),dict(receipt,withheld_reason='Free text!'),
+                        dict(receipt,message_ref='message-001'),dict(request_id='held-001',outcome='withheld'),
+                        dict(request_id='held-001',outcome='failed',withheld_reason='resolution_silent')):
+            self.assertEqual(self.call('PUT',path+'/receipt',invalid)[1]['error'],'invalid_request')
+        final=self.call('PUT',path+'/receipt',receipt); self.assertEqual(final[1]['state'],'withheld')
+        self.assertEqual(self.call('PUT',path+'/receipt',receipt)[1],final[1])
+        self.assertEqual(self.call('PUT',path+'/receipt',dict(receipt,withheld_reason='already_resolved'))[1]['error'],'receipt_conflict')
+        self.assertEqual(self.call('PUT',path+'/receipt',dict(request_id='held-001',outcome='failed'))[1]['error'],'receipt_conflict')
+        claim=self.call('POST',path+'/claim',{'request_id':'held-002'})[1]
+        self.assertEqual((claim['dispatch_allowed'],claim['state']),(False,'withheld'))
+        self.assertEqual([d['delivery_id'] for d in self.call('GET','/v1/deliveries?state=withheld')[1]['items']],[delivery])
+        self.assertEqual(self.call('GET','/v1/deliveries?state=failed')[1]['items'],[])
+        self.process.kill(); self.process.communicate(); self.start()
+        self.assertEqual(self.call('GET',self.incident)[1]['deliveries'][0]['receipt'],receipt)
     def test_denial_body_limits_filters_privacy(self):
         self.publish()
         self.assertEqual(self.call('GET',self.incident,actor='denied')[0],404)
