@@ -10,10 +10,16 @@ import sys
 CHECK = r"""
 import json
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+# DMK blocks a paired run with this reason when the enrolled entry continues
+# on a native session that neither its Codex binding nor its Claude selection
+# captures.
+UNSELECTED = 'native_source_unselected'
 
 def properties(unit, *keys):
     result = subprocess.run(
@@ -42,7 +48,58 @@ def unit_time(value):
     return int(subprocess.check_output(['date', '-d', value, '+%s'], text=True, timeout=2))
 
 
-def classified_evidence(state, triage):
+def paired_source(profile):
+    # Whether the paired conversation still runs on the bound native thread.
+    # Paired review reads only the bound native thread. When the enrolled
+    # conversation's latest turn ran on another native thread (for example a
+    # changed general harness), its new dialogue is never reviewed.
+    if 'conversation_db' not in profile:
+        return 'unknown'
+    try:
+        config = read(Path(profile['state_dir']) / 'binding.json')
+    except FileNotFoundError:
+        return 'unknown'
+    bound = config['binding']['selected_session_id']
+    # An explicit Claude selection (DMK paired_claude select-claude) captures
+    # the entry's selected Claude sessions too. Only their ids are read here;
+    # DMK itself verifies the selection against its retained receipt.
+    captured = {bound}
+    try:
+        selection = read(Path(profile['state_dir']) / 'claude-binding.json')
+    except FileNotFoundError:
+        selection = None
+    if selection is not None:
+        try:
+            sessions = [item['session_id'] for item in selection['sessions']]
+        except (KeyError, TypeError):
+            return 'unknown'
+        if not all(type(item) is str and item for item in sessions):
+            return 'unknown'
+        captured.update(sessions)
+    registry = Path(profile['conversation_db']).resolve(strict=True)
+    # Never create journal files as the observing account inside the owner's
+    # store: read a live WAL through its existing files, or a closed store as
+    # immutable.
+    wal, shm = (Path(str(registry) + suffix).exists() for suffix in ('-wal', '-shm'))
+    if wal != shm:
+        return 'unknown'
+    mode = 'mode=ro' if wal else 'immutable=1'
+    con = sqlite3.connect(registry.as_uri() + '?' + mode, uri=True, timeout=2)
+    try:
+        row = con.execute(
+            'SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id = t.session_id'
+            ' WHERE s.codex_thread_id = ? AND t.from_user_id = ?'
+            ' AND length(t.native_thread_id) > 0 ORDER BY t.id DESC LIMIT 1',
+            (bound, config['human_id'])).fetchone()
+    finally:
+        con.close()
+    return 'moved' if row is not None and row[0] not in captured else 'current'
+
+
+def classified_evidence(state, triage, profile):
+    source = paired_source(profile)
+    if source == 'moved':
+        return 'dmk_review_source_moved'
     classified = triage.get('classified_pages')
     if type(classified) is int and classified > 0:
         return 'healthy'
@@ -56,7 +113,9 @@ def classified_evidence(state, triage):
         if evidence.get('state') == 'classified' and evidence.get('decision') and evidence.get('sources'):
             return 'healthy'
     if classified == 0 and type(triage.get('completed_pages')) is int:
-        return 'dmk_review_no_eligible_input'
+        # No dialogue is normal. A caught-up, fully captured cycle on the
+        # verified bound thread is healthy; an unverifiable source still warns.
+        return 'healthy' if source == 'current' else 'dmk_review_no_eligible_input'
     return 'dmk_review_unconfirmed'
 
 
@@ -98,6 +157,8 @@ def paired_review():
     backup = receipt.get('backup', {})
     if fresh and 'backup_profile' in profile and backup.get('state') == 'failed':
         return 'dmk_review_incomplete'
+    if fresh and receipt.get('state') == 'blocked' and receipt.get('reason_code') == UNSELECTED:
+        return 'dmk_review_source_moved'
     if job.get('Result') != 'success' or (fresh and receipt.get('state') == 'blocked'):
         return 'dmk_review_sleep_blocked'
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
@@ -107,7 +168,7 @@ def paired_review():
         verified = backup.get('verified_baselines')
         if backup.get('state') != 'current' or type(verified) is not int or verified < 1:
             return 'dmk_review_unconfirmed'
-    return classified_evidence(state, triage)
+    return classified_evidence(state, triage, profile)
 
 def classify():
     timer = properties('hmk-memory-worker.timer', 'LoadState', 'ActiveState', 'Triggers',
@@ -139,6 +200,8 @@ def classify():
         for phase in [*phases, sleep]
     ):
         return 'dmk_review_dispatch_unresolved'
+    if sleep.get('state') == 'blocked' and sleep.get('reason_code') == UNSELECTED:
+        return 'dmk_review_source_moved'
     if any(
         phase.get('state') in ('pending', 'deferred')
         and phase.get('reason_code') == 'source_context_budget_exceeded'
@@ -178,12 +241,13 @@ def classify():
                 or sleep.get('capture_complete') is not True):
             return 'dmk_review_unconfirmed'
         selected = read(paired)
-        return classified_evidence(Path(selected['state_dir']), sleep)
+        return classified_evidence(Path(selected['state_dir']), sleep, selected)
     return 'dmk_review_unconfirmed'
 
 try:
     state = classify()
-except (KeyError, IndexError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+except (KeyError, IndexError, TypeError, ValueError, OSError, sqlite3.Error,
+        subprocess.SubprocessError):
     state = 'observation_unreadable'
 print(json.dumps({'schema': 'dm.monitor.dmk-lifecycle/v1', 'state': state}))
 """
