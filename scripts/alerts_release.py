@@ -26,6 +26,9 @@ import time
 TAG = re.compile(r'alerts-\d{4}\.\d{2}\.\d{2}\.\d{1,3}')
 SCHEMA = 'daimon-alerts.release/v1'
 MIN_FREE = 15 * 2**30
+# Paths that never enter the core executable. A tag whose changes since a
+# built release stay within them may reuse that release's verified core.
+NON_CORE = ('scripts/', 'tests/', 'docs/', 'deploy/', '.github/', 'README.md', '.gitignore')
 
 
 def git(repo, *args):
@@ -77,6 +80,18 @@ def build(args):
         raise SystemExit(f'{args.tag} is not on {args.branch}; releases come only from the default branch')
     if target.exists():
         raise SystemExit(f'{target} exists; releases are immutable')
+    core = None
+    if args.core_from:
+        if args.cargo:
+            raise SystemExit('--core-from and --cargo are exclusive')
+        source = release_dir(args.releases, args.core_from)
+        prior = verify(source)
+        if 'daimon-alerts' not in prior['files']:
+            raise SystemExit(f'{args.core_from} carries no core executable')
+        changed = git(args.repo, 'diff', '--name-only', prior['commit'], commit).splitlines()
+        if any(not path.startswith(NON_CORE) for path in changed):
+            raise SystemExit(f'core inputs changed since {args.core_from}; build the core with --cargo')
+        core = dict(tag=args.core_from, commit=prior['commit'], sha256=prior['files']['daimon-alerts'])
     free = shutil.disk_usage(args.releases.parent if not args.releases.exists() else args.releases).free
     if free < MIN_FREE:
         raise SystemExit('free space below the build floor; free space first')
@@ -97,10 +112,16 @@ def build(args):
                     shutil.copy2(args.releases / '.cargo-target' / 'release' / 'daimon-alerts', staging / 'daimon-alerts')
                 finally:
                     shutil.rmtree(tree)
+            if core:
+                shutil.copy2(args.releases / core['tag'] / 'daimon-alerts', staging / 'daimon-alerts')
+                if digest(staging / 'daimon-alerts') != core['sha256']:
+                    raise SystemExit(f'{core["tag"]} core differs from its release.json')
             for p in staging.rglob('*.py'):
                 compile(p.read_bytes(), str(p), 'exec')
             meta = dict(schema=SCHEMA, component='daimon-alerts', tag=args.tag, commit=commit,
                         branch=args.branch, built_at=int(time.time()), files=inventory(staging))
+            if core:
+                meta['core_from'] = core
             (staging / 'release.json').write_text(json.dumps(meta, indent=1, sort_keys=True) + '\n')
             for p in sorted(staging.rglob('*'), reverse=True):
                 p.chmod(0o500 if p.is_dir() or os.access(p, os.X_OK) else 0o400)
@@ -235,6 +256,9 @@ def main(argv=None):
     b.add_argument('--repo', type=Path, required=True)
     b.add_argument('--branch', default='origin/main')
     b.add_argument('--cargo', action='store_true', help='also build the core executable from the tag')
+    b.add_argument('--core-from', metavar='TAG',
+                   help='reuse the verified core executable of a built release when no core input '
+                        '(anything outside scripts/, tests/, docs/, deploy/, .github/) changed since its commit')
     for name in ('select', 'rollback'):
         s = sub.add_parser(name)
         if name == 'select':
