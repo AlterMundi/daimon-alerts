@@ -64,7 +64,7 @@ class MailboxBacklogProbeTests(unittest.TestCase):
 class AttentionProbeDiagnosticsTests(unittest.TestCase):
     """Each non-healthy read names its branch in a private bounded file."""
 
-    def run_probe(self, script, directory):
+    def run_probe(self, script, directory, confirm=True):
         fake = Path(directory) / 'gateway'
         fake.write_text('#!/bin/sh\n' + script)
         fake.chmod(0o755)
@@ -72,6 +72,8 @@ class AttentionProbeDiagnosticsTests(unittest.TestCase):
         command = [sys.executable, str(ROOT / 'scripts' / 'attention_heartbeat_probe.py'), str(fake)]
         env = dict(os.environ, DAIMON_ALERTS_ATTENTION_PROBE_LOG=str(log))
         out = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30)
+        if confirm and json.loads(out.stdout)['state'] == 'healthy' and log.exists():
+            out = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30)
         rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return json.loads(out.stdout), rows
 
@@ -96,7 +98,8 @@ class AttentionProbeDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             printed, rows = self.run_probe('echo token=secret; exit 3\n', directory)
             self.assertEqual(printed['state'], 'observation_unreadable')
-            self.assertEqual((rows[0]['branch'], rows[0]['exit_code']), ('control_exit', 3))
+            self.assertEqual((rows[-1]['branch'], rows[-1]['exit_code']), ('control_exit', 3))
+            self.assertEqual([(r['attempts'], r['confirmed']) for r in rows], [(2, False), (2, True)])
             self.assertNotIn('secret', json.dumps(rows))
         with tempfile.TemporaryDirectory() as directory:
             original = probe.CONTROL_TIMEOUT_S
@@ -111,7 +114,45 @@ class AttentionProbeDiagnosticsTests(unittest.TestCase):
             self.assertEqual((state, detail['branch']), ('observation_unreadable', 'control_timeout'))
         with tempfile.TemporaryDirectory() as directory:
             printed, rows = self.run_probe('echo not-json\n', directory)
-            self.assertEqual(rows[0]['branch'], 'control_reply_unparsable')
+            self.assertEqual(rows[-1]['branch'], 'control_reply_unparsable')
+
+    def test_unreadable_needs_two_runs_and_readable_states_stay_immediate(self):
+        now = int(time.time() * 1000)
+        stopped = {'ok': True, 'result': {'producer': {'stopped_reason': 'x'}}}
+        healthy = {'ok': True, 'result': {'producer': {'mode': 'continuous', 'last_success_at_unix_ms': now}}}
+        with tempfile.TemporaryDirectory() as directory:
+            flaky = Path(directory) / 'count'
+            # First attempt fails, the in-run retry reads healthy: nothing is reported.
+            script = ('if [ ! -e %s ]; then touch %s; exit 1; fi\ncat <<EOF\n%s\nEOF\n'
+                      % (flaky, flaky, json.dumps(healthy)))
+            printed, rows = self.run_probe(script, directory, confirm=False)
+            self.assertEqual(printed['state'], 'healthy')
+            self.assertEqual(rows, [])
+            # One unreadable run is held back; the next unreadable run reports it, and so does every later one.
+            states = [self.run_probe('exit 1\n', directory, confirm=False)[0]['state'] for _ in range(3)]
+            self.assertEqual(states, ['healthy', 'observation_unreadable', 'observation_unreadable'])
+            # A readable result clears the pending marker.
+            self.run_probe('cat <<EOF\n' + json.dumps(healthy) + '\nEOF\n', directory, confirm=False)
+            self.assertEqual(self.run_probe('exit 1\n', directory, confirm=False)[0]['state'], 'healthy')
+            # Stopped attention is reported on the first read, with no pending state involved.
+            printed, _ = self.run_probe('cat <<EOF\n' + json.dumps(stopped) + '\nEOF\n', directory, confirm=False)
+            self.assertEqual(printed['state'], 'attention_stopped')
+
+    def test_pending_marker_expires_and_unwritable_marker_reports_at_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = ['/nonexistent-gateway']
+            os.environ['DAIMON_ALERTS_ATTENTION_PROBE_LOG'] = str(Path(directory) / 'diag.jsonl')
+            try:
+                self.assertFalse(probe.confirm_unreadable(control, 1_000_000))
+                self.assertTrue(probe.confirm_unreadable(control, 1_030_000))
+                self.assertFalse(probe.confirm_unreadable(control, 1_030_000 + probe.PENDING_MAX_AGE_MS + 1))
+                os.environ['DAIMON_ALERTS_ATTENTION_PROBE_LOG'] = '/proc/no-such-dir/diag.jsonl'
+                self.assertTrue(probe.confirm_unreadable(control, 2_000_000))
+            finally:
+                os.environ.pop('DAIMON_ALERTS_ATTENTION_PROBE_LOG', None)
+
+    def test_both_attempts_fit_the_monitor_probe_bound(self):
+        self.assertLess(2 * probe.CONTROL_TIMEOUT_S + probe.RETRY_PAUSE_S, 10)
 
     def test_healthy_read_writes_nothing_and_the_file_stays_bounded(self):
         now = int(time.time() * 1000)

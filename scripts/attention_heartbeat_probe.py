@@ -13,9 +13,20 @@ stale age with the producer's last check timing) to a private diagnostics
 file, so a transient failure keeps its cause after the next healthy read.
 Only producer timing and closed reasons are written: no control output,
 contract, sources or secrets. A write failure never changes the state.
+
+attention_stopped and attention_stale are reported on the first read. A control
+timeout or unreadable reply is retried once after a short pause inside the run
+(both attempts fit the monitor's 10 s probe bound), and observation_unreadable
+is reported only when the previous run also ended unreadable: a single dropped
+read opened and closed gateway-attention-itaca twelve times in seven hours
+(2026-12-17) while the Gateway kept running. The first unreadable run reports
+healthy and leaves a private pending marker, keyed by the control argv; any
+readable result clears it. If the marker cannot be written, the probe reports
+observation_unreadable immediately.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -25,7 +36,10 @@ from pathlib import Path
 
 SCHEMA = 'dm.monitor.attention-heartbeat/v1'
 STALE_MS = 180_000
-CONTROL_TIMEOUT_S = 8
+CONTROL_TIMEOUT_S = 4
+RETRY_PAUSE_S = 0.5
+# Runs are 30 s apart; an older marker belongs to an earlier, already-ended episode.
+PENDING_MAX_AGE_MS = 120_000
 DIAGNOSTICS_ENV = 'DAIMON_ALERTS_ATTENTION_PROBE_LOG'
 DIAGNOSTICS_KEEP = 500
 
@@ -136,9 +150,57 @@ def observe(control: list[str]) -> tuple[str, dict]:
     return state, {'branch': branch, 'elapsed_ms': elapsed(), 'producer': evidence}
 
 
+def pending_path(control: list[str]) -> Path:
+    key = hashlib.sha256(json.dumps(control).encode()).hexdigest()[:16]
+    return diagnostics_path().with_name(f'attention-heartbeat-probe.pending-{key}')
+
+
+def confirm_unreadable(control: list[str], now_ms: int) -> bool:
+    """True when the previous run was also unreadable. Every unreadable run
+    refreshes the marker so a long outage stays reported on every run."""
+    path = pending_path(control)
+    confirmed = False
+    try:
+        confirmed = 0 <= now_ms - int(path.read_text()) <= PENDING_MAX_AGE_MS
+    except (OSError, ValueError):
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(path.name + '.tmp')
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(str(now_ms))
+        os.replace(temporary, path)
+    except OSError:
+        return True
+    return confirmed
+
+
+def clear_pending(control: list[str]) -> None:
+    try:
+        pending_path(control).unlink()
+    except OSError:
+        pass
+
+
 def main(argv: list[str]) -> int:
-    state, detail = observe(argv[1:])
-    if state != 'healthy':
+    control = argv[1:]
+    state, detail = observe(control)
+    attempts = 1
+    if state == 'observation_unreadable' and control:
+        time.sleep(RETRY_PAUSE_S)
+        state, detail = observe(control)
+        attempts = 2
+    detail['attempts'] = attempts
+    if state == 'observation_unreadable' and control:
+        now = time.time_ns() // 1_000_000
+        detail['confirmed'] = confirm_unreadable(control, now)
+        if not detail['confirmed']:
+            record({'at_unix_ms': now, 'state': state, **detail})
+            state, detail = 'healthy', None
+    else:
+        clear_pending(control)
+    if detail is not None and state != 'healthy':
         record({'at_unix_ms': time.time_ns() // 1_000_000, 'state': state, **detail})
     print(json.dumps({'schema': SCHEMA, 'state': state}))
     return 0
