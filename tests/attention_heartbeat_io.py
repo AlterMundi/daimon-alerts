@@ -30,6 +30,29 @@ class AttentionProbeTests(unittest.TestCase):
                          'healthy')
         self.assertEqual(probe.classify({'producer': {'mode': 'finite'}}, now), 'healthy')
 
+    def test_owned_execution_within_its_deadline_is_not_stale(self):
+        # 2026-12-18 12:29 UTC: a heartbeat turn ran 3.5 min; the Gateway held
+        # checks until it ended and the probe reported attention_stale.
+        now = 10_000_000
+        waiting = {'mode': 'continuous', 'last_success_at_unix_ms': now - 181_000}
+        def status(phase, deadline, producer=waiting):
+            return {'producer': producer, 'executions': [
+                {'phase': 'terminal', 'inference_allowance': {'deadline_unix_ms': now + 60_000}},
+                {'phase': phase, 'inference_allowance': {'deadline_unix_ms': deadline}}]}
+        self.assertEqual(probe.classify(status('owned', now + 400_000), now), 'healthy')
+        self.assertEqual(probe.classify(status('stopping', now + 1), now), 'healthy')
+        # Past its deadline, finished, or without a deadline the wait is stale again.
+        self.assertEqual(probe.classify(status('owned', now - 1), now), 'attention_stale')
+        self.assertEqual(probe.classify(status('terminal', now + 400_000), now), 'attention_stale')
+        self.assertEqual(probe.classify(status('owned', None), now), 'attention_stale')
+        self.assertEqual(probe.classify({'producer': waiting, 'executions': 'x'}, now), 'attention_stale')
+        # A wait longer than BUSY_MAX_MS is stale even with a live execution.
+        long_wait = {'mode': 'continuous', 'last_success_at_unix_ms': now - probe.BUSY_MAX_MS - 1}
+        self.assertEqual(probe.classify(status('owned', now + 400_000, long_wait), now), 'attention_stale')
+        # A stop reason still wins.
+        stopped = {'stopped_reason': 'x', 'mode': 'continuous', 'last_success_at_unix_ms': now}
+        self.assertEqual(probe.classify(status('owned', now + 400_000, stopped), now), 'attention_stopped')
+
     def test_probe_and_monitor_read_a_fake_gateway_control(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = Path(directory) / 'gateway'
@@ -150,6 +173,27 @@ class AttentionProbeDiagnosticsTests(unittest.TestCase):
                 self.assertTrue(probe.confirm_unreadable(control, 2_000_000))
             finally:
                 os.environ.pop('DAIMON_ALERTS_ATTENTION_PROBE_LOG', None)
+
+    def test_stale_right_after_a_running_execution_is_the_catch_up(self):
+        now = int(time.time() * 1000)
+        waiting = {'mode': 'continuous', 'last_success_at_unix_ms': now - 181_000}
+        busy = {'ok': True, 'result': {'producer': waiting, 'executions': [
+            {'phase': 'owned', 'inference_allowance': {'deadline_unix_ms': now + 400_000}}]}}
+        ended = {'ok': True, 'result': {'producer': waiting, 'executions': [
+            {'phase': 'terminal', 'inference_allowance': {'deadline_unix_ms': now + 400_000}}]}}
+        reply = lambda v: 'cat <<EOF\n' + json.dumps(v) + '\nEOF\n'
+        with tempfile.TemporaryDirectory() as directory:
+            # No running execution seen before: a stall is reported on the first read.
+            self.assertEqual(self.run_probe(reply(ended), directory, confirm=False)[0]['state'], 'attention_stale')
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.run_probe(reply(busy), directory, confirm=False)[0]['state'], 'healthy')
+            printed, rows = self.run_probe(reply(ended), directory, confirm=False)
+            self.assertEqual(printed['state'], 'healthy')
+            self.assertTrue(rows[-1]['after_execution'])
+            log = Path(directory) / 'diag.jsonl'
+            marker = next(Path(directory).glob('attention-heartbeat-probe.busy-*'))
+            marker.write_text(str(now - probe.BUSY_GRACE_MS - 5_000))
+            self.assertEqual(self.run_probe(reply(ended), directory, confirm=False)[0]['state'], 'attention_stale')
 
     def test_both_attempts_fit_the_monitor_probe_bound(self):
         self.assertLess(2 * probe.CONTROL_TIMEOUT_S + probe.RETRY_PAUSE_S, 10)

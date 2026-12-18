@@ -23,6 +23,12 @@ read opened and closed gateway-attention-itaca twelve times in seven hours
 healthy and leaves a private pending marker, keyed by the control argv; any
 readable result clears it. If the marker cannot be written, the probe reports
 observation_unreadable immediately.
+
+The Gateway holds checks while an attention execution it delivered is owned or
+stopping. Such a wait within the execution's inference deadline (and at most
+30 min since the last success) is healthy, and so is a stale read within 90 s
+of a read that saw it running (the catch-up check). Any other stale read is
+reported at once.
 """
 from __future__ import annotations
 
@@ -36,6 +42,16 @@ from pathlib import Path
 
 SCHEMA = 'dm.monitor.attention-heartbeat/v1'
 STALE_MS = 180_000
+# The Gateway skips checks while an attention execution it delivered is still
+# owned or stopping (executions::unresolved_on); that wait is not staleness.
+# Each execution carries its own inference deadline; a wait past it, or past
+# BUSY_MAX_MS since the last successful check, is reported as stale.
+BUSY_PHASES = {'owned', 'stopping'}
+BUSY_MAX_MS = 1_800_000
+# After that execution ends the Gateway checks on its next 30 s backend tick.
+# A stale read within this grace of a read that saw the execution running is
+# that catch-up, not a stall; a stall with no preceding execution stays immediate.
+BUSY_GRACE_MS = 90_000
 CONTROL_TIMEOUT_S = 4
 RETRY_PAUSE_S = 0.5
 # Runs are 30 s apart; an older marker belongs to an earlier, already-ended episode.
@@ -58,8 +74,25 @@ def classify(status: dict, now_ms: int) -> str:
         return 'attention_stopped'
     last = producer.get('last_success_at_unix_ms')
     if producer.get('mode') == 'continuous' and (not isinstance(last, int) or now_ms - last > STALE_MS):
+        if isinstance(last, int) and now_ms - last <= BUSY_MAX_MS and executing(status, now_ms):
+            return 'healthy'
         return 'attention_stale'
     return 'healthy'
+
+
+def executing(status: dict, now_ms: int) -> bool:
+    """An owned attention execution is still within its inference deadline."""
+    executions = status.get('executions')
+    if not isinstance(executions, list):
+        return False
+    for execution in executions:
+        if not isinstance(execution, dict) or execution.get('phase') not in BUSY_PHASES:
+            continue
+        allowance = execution.get('inference_allowance')
+        deadline = allowance.get('deadline_unix_ms') if isinstance(allowance, dict) else None
+        if isinstance(deadline, int) and not isinstance(deadline, bool) and now_ms <= deadline:
+            return True
+    return False
 
 
 def _int(value):
@@ -91,6 +124,7 @@ def producer_evidence(status: dict, now_ms: int) -> dict:
         },
         'next_check_in_ms': None if next_check is None else next_check - now_ms,
         'health': text(health.get('state')),
+        'executing': executing(status, now_ms),
         'broken_lanes': {name: text(lane.get('reason')) for name, lane in sorted(lanes.items())
                          if isinstance(lane, dict) and lane.get('invariant') == 'broken'},
     }
@@ -183,6 +217,30 @@ def clear_pending(control: list[str]) -> None:
         pass
 
 
+def busy_path(control: list[str]) -> Path:
+    return pending_path(control).with_name(pending_path(control).name.replace('.pending-', '.busy-'))
+
+
+def note_busy(control: list[str], now_ms: int) -> None:
+    try:
+        path = busy_path(control)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(path.name + '.tmp')
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(str(now_ms))
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def recently_busy(control: list[str], now_ms: int) -> bool:
+    try:
+        return 0 <= now_ms - int(busy_path(control).read_text()) <= BUSY_GRACE_MS
+    except (OSError, ValueError):
+        return False
+
+
 def main(argv: list[str]) -> int:
     control = argv[1:]
     state, detail = observe(control)
@@ -192,8 +250,14 @@ def main(argv: list[str]) -> int:
         state, detail = observe(control)
         attempts = 2
     detail['attempts'] = attempts
+    now = time.time_ns() // 1_000_000
+    if control and (detail.get('producer') or {}).get('executing'):
+        note_busy(control, now)
+    if state == 'attention_stale' and control and recently_busy(control, now):
+        detail['after_execution'] = True
+        record({'at_unix_ms': now, 'state': state, **detail})
+        state, detail = 'healthy', None
     if state == 'observation_unreadable' and control:
-        now = time.time_ns() // 1_000_000
         detail['confirmed'] = confirm_unreadable(control, now)
         if not detail['confirmed']:
             record({'at_unix_ms': now, 'state': state, **detail})
