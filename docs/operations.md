@@ -272,7 +272,15 @@ the unit in the same step.
 Code rollback selects the previous pinned release and restarts only Alerts and/or
 its observer. Never restore old state merely to roll software back. Migration
 v1 is transactional; a future unsupported version refuses startup. Take an online
-verified snapshot before future migrations. Preserve observer projection revision
+verified snapshot before future migrations.
+
+Migration 2 (contract revision 1.1) runs transactionally on the first start of a
+1.1 core: it rebuilds the deliveries table so its state constraint admits
+`withheld`, copying every row with its sequence and the AUTOINCREMENT high-water
+mark, and sets `user_version` 2. No receipt is rewritten or backfilled. Take a
+verified `backup` snapshot first. A pre-1.1 core refuses `user_version` 2, so
+after this migration a software rollback is not possible without restoring that
+snapshot (which discards later receipts); prefer rolling forward. Preserve observer projection revision
 state and receipt/reconciliation evidence on software rollback.
 
 Retention prunes old resolved incidents only if no pending/uncertain delivery

@@ -1,0 +1,35 @@
+{
+  "delivery_id": "fictional-intent",
+  "producer_id": "fictional-hmk",
+  "incident_id": "credit-failure-001",
+  "receiving_scope": "fictional-human",
+  "adapter_id": "fictional-telegram",
+  "created_at": 1791880011,
+  "state": "withheld",
+  "projection": {
+    "schema": "daimon-alerts/v1",
+    "producer_id": "fictional-hmk",
+    "incident_id": "credit-failure-001",
+    "operation_id": "batch-001",
+    "revision": 2,
+    "receiving_scope": "fictional-human",
+    "phase": "index",
+    "resource_ref": "fictional-memory-worker",
+    "severity": "info",
+    "problem_code": "payment_required",
+    "summary": "Fictional pending batch completed after explicit recovery.",
+    "action": "Restore provider credit, then explicitly resume the pending request.",
+    "source_at": 1791880000,
+    "updated_at": 1791880010,
+    "processing_state": "resolved",
+    "work_preserved": true
+  },
+  "request_id": "attempt-002",
+  "claimed_by": "fictional-receiver",
+  "claimed_at": 1791880012,
+  "receipt": {
+    "request_id": "attempt-002",
+    "outcome": "withheld",
+    "withheld_reason": "resolution_silent"
+  }
+}
