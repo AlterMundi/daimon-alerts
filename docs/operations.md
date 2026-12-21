@@ -490,6 +490,46 @@ publications while its state is unchanged, and resolves when the Gateway
 reports healthy again. The probe reads no message text
 and never changes a circuit, a message or a turn.
 
+### New-core attention (DaimonApp #1823 P5)
+
+A conversation that a new-core `daimon-entry` serves runs its attention
+(heartbeat) inside that entry. The entry computes `attention.liveness`
+(`daimon.attention-liveness/v1`) from its committed record each time
+`GET /v1/health` is read, not from its tick thread. A `new_core_attention`
+target reads it from outside the entry through
+`scripts/new_core_attention_probe.py http://127.0.0.1:PORT/v1/health`
+(optionally `--token-file PATH`, and `--only INV,...` so that one target per
+invariant group keeps its own incident; at most eight such targets per
+observer). The alarm therefore does not depend on the loop it judges.
+
+Each target yields one incident, whose state is the most urgent current
+violation:
+- `owner_mismatch`, `binding_mismatch`, `attention_off`: the entry's transfer
+  proof is missing or for another owner, generation or set of sources;
+- `producer_stale`: no committed tick in three read intervals;
+- `admitted_without_progress` and `attention_unsettled`: admitted work did not
+  start, or did not settle, within its bound;
+- `source_failing`;
+- `backlog_waiting`, which is a warning;
+- `attention_degraded`: an invariant this probe does not know yet;
+- `attention_paused`: a warning, raised only when there is no violation;
+- `attention_missing`: health answers without attention;
+- `health_unauthorized`: the entry answers 401 or 403;
+- `observation_unreadable`: the entry is unreachable (process loss), or its
+  health is malformed.
+
+Readable states are reported on the first read. An unreadable read is retried
+once within the run and reported only when the previous run was unreadable as
+well. Each non-healthy run writes one closed line, naming the state and its
+branch, to a private diagnostics file
+(`DAIMON_ALERTS_NEW_CORE_ATTENTION_LOG`). It records no reason text, paths or
+secrets. The probe sends no control, and it never pauses, resumes or
+reconciles anything.
+
+Install a target only after attention is active on that entry (the
+DaimonApp cutover runbook): before that, the entry is off by design and the
+target reports `attention_off`. Qualification: `python tests/new_core_attention_io.py`.
+
 Bodies and permits keep their own targets (`http_health`, `https_health_group`,
 `profile_renewal`): each opens its incident on the first failed observation,
 so with the 30-second observer timer an unreachable body is reported within a
