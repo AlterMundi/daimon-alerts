@@ -179,6 +179,12 @@ def gateway_supervision(command):
 
 ATTENTION_STATES = {'healthy', 'observation_unreadable', 'attention_stopped', 'attention_stale'}
 MAILBOX_STATES = {'healthy', 'observation_unreadable', 'mail_not_taken'}
+# Attention of a new-core entry (DaimonApp #1823 P5, new_core_attention_probe.py).
+NEW_CORE_ATTENTION_STATES = {
+    'healthy', 'observation_unreadable', 'health_unauthorized', 'attention_missing',
+    'attention_paused', 'attention_degraded', 'owner_mismatch', 'binding_mismatch',
+    'attention_off', 'producer_stale', 'admitted_without_progress', 'attention_unsettled',
+    'source_failing', 'backlog_waiting'}
 
 
 def closed_probe(command, schema, states):
@@ -327,6 +333,9 @@ def probe(target):
         return attention_heartbeat(target['command'])
     if target['kind'] == 'mailbox_backlog':
         return closed_probe(target['command'], 'dm.monitor.mailbox-backlog/v1', MAILBOX_STATES)
+    if target['kind'] == 'new_core_attention':
+        return closed_probe(target['command'], 'dm.monitor.new-core-attention/v1',
+                            NEW_CORE_ATTENTION_STATES)
     if target['kind'] == 'provider_auth':
         try:
             result = subprocess.run(target['command'], capture_output=True,
@@ -507,7 +516,7 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
            'conversation_access_needs_requalification', 'conversation_entry_unavailable',
            'extension_disconnected', 'extension_unresponsive', 'native_unresponsive',
            'matrix_reader_unavailable', *MATRIX_RECEIVING_STATES,
-           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES | ATTENTION_STATES | MAILBOX_STATES
+           'memory_reclaim_pressure', 'native_restarted', 'memory_oom', 'enrollment_unavailable'} | PROFILE_RENEWAL_STATES | DMK_LIFECYCLE_STATES | GATEWAY_SUPERVISION_STATES | ATTENTION_STATES | MAILBOX_STATES | NEW_CORE_ATTENTION_STATES
 
 
 CODE_FIELDS = {'command', 'receiving_command'}
@@ -535,12 +544,17 @@ class Monitor:
         if gateway_checks > 4:
             raise ValueError('at most four Gateway supervision checks per observer')
         attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
+        # New-core entries: one per conversation entry, or one per invariant
+        # group of an entry (--only), bounded separately.
+        core_checks = sum(t.get('kind') == 'new_core_attention' for t in targets)
         # One supervised unit per embodiment body: a host with several bodies
         # needs each body's own liveness, so allow up to 12 more unit checks.
         unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 12)
         if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
+                or core_checks > 8
                 or not 1 <= len(targets) <= (16 + gateway_checks + app_checks + dmk_checks
-                                             + attention_checks + profile_checks + unit_checks)
+                                             + attention_checks + profile_checks + unit_checks
+                                             + core_checks)
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
@@ -548,7 +562,7 @@ class Monitor:
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
             if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision',
-                                  'attention_heartbeat', 'mailbox_backlog'):
+                                  'attention_heartbeat', 'mailbox_backlog', 'new_core_attention'):
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
@@ -1079,6 +1093,22 @@ class Monitor:
                 'attention_stopped': 'automatic attention is stopped',
                 'attention_stale': 'automatic attention has not completed a check in the last three minutes',
             }.get(reason, 'automatic attention could not be observed') + '.'
+        if target['kind'] == 'new_core_attention':
+            summary = target['id'] + ': ' + {
+                'healthy': 'attention is running',
+                'owner_mismatch': 'attention stopped: the conversation is owned by another engine or revision',
+                'binding_mismatch': 'attention stopped: its transfer proof is for another generation, binding or set of sources',
+                'attention_off': 'attention is off: its transfer proof is missing or no longer valid',
+                'producer_stale': 'attention has not completed a check in three read intervals',
+                'admitted_without_progress': 'attention work was admitted and no turn began on it within its bound',
+                'attention_unsettled': 'attention work began and has not settled within its bound',
+                'source_failing': 'an attention source has been failing past its bound',
+                'backlog_waiting': 'retained attention work is waiting past its bound to be offered',
+                'attention_degraded': 'attention reports a liveness problem this monitor does not know yet',
+                'attention_paused': 'attention is paused by its operator',
+                'attention_missing': 'the entry answers without attention',
+                'health_unauthorized': 'the entry refuses the health check',
+            }.get(reason, 'attention of the entry could not be observed') + '.'
         if target['kind'] == 'mailbox_backlog':
             summary = target['id'] + ': ' + {
                 'healthy': 'every delivered message was taken',
@@ -1101,7 +1131,8 @@ class Monitor:
                     summary = previous
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
-                                            'admission_renew_exhausted') else 'error'
+                                            'admission_renew_exhausted', 'attention_paused',
+                                            'backlog_waiting') else 'error'
         if prior and prior['processing_state'] == 'open':
             # Renew a verified unchanged condition at most once per minute.
             # Keeping the state open preserves the existing delivery intent.
@@ -1132,6 +1163,8 @@ class Monitor:
                                  if target['kind'] == 'attention_heartbeat' else
                                  'Check that the host integrator is running and reading its inbox. Delivered mail stays in the mailbox; never resend or replay it.'
                                  if target['kind'] == 'mailbox_backlog' else
+                                 'Read the entry\'s GET /v1/health attention member (liveness, sources, pending) and GET /v1/attention. Resume a pause only by its control generation; reconcile unsettled work, never replay it. An owner or binding mismatch keeps attention off by design: follow the transfer runbook, never force a flip.'
+                                 if target['kind'] == 'new_core_attention' else
                                  'Inspect the selected resource and native control health. The native supervisor recovers a departed daemon while retaining unresponsive work. No model requests, conversation replay or automatic memory resizing.'
                                  if target['kind'] in ('native_codex', 'incus_native', 'cgroup_memory', 'host_memory') else
                                  'Inspect the selected service and browser connection; recover explicitly and verify an actual operation. No models or automatic task retries.'),
