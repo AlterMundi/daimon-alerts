@@ -61,14 +61,53 @@ For `memory_runtime.py` supervised by HMK's finite service, select
 `worker_mode: "oneshot"`, `worker_unit: "hmk-memory-worker.service"` and
 `worker_systemd_scope: "user"` (or `"system"` for a system manager). The observer
 checks LoadState, Type, ActiveState, Result, ExecMainCode and ExecMainStatus.
-A completed exit 0 with an idle/pending receipt is observable; exit 2 preserves
-pending work and is also observable even though systemd marks the unit failed.
+A finished run that systemd counted as success (`Result=success`) with an
+idle/pending receipt is observable whatever its exit status: a unit whose
+`SuccessExitStatus` includes 2 (work remains) reports `Result=success` and
+`ExecMainStatus=2`. Exit 2 that systemd counts as a failure (`Result=exit-code`)
+with a pending receipt also preserves pending work and is observable.
 Its provider incident remains open. Systemd may discard successful invocation
 metadata after a unit becomes inactive; a fresh idle/pending HMK receipt is then
 required, and no invocation is inferred from the unit alone. Exit 1, signal death
 or an inactive unit with a running receipt requires attention. Missing/mismatched
-supervision is unreadable. Receipt age still detects overdue observation;
-an active timer does not certify the last worker invocation. Select freshness
+supervision is unreadable, and so is a failed, incomplete or timed-out
+`systemctl show` reply. A read with a part missing never declares recovery: an
+incident that is already open neither closes nor changes on it, and only a
+complete healthy read closes it. Nor does it hide a confirmed failure: a failed
+run that the unit confirms is reported as worker_stopped even while the receipt
+cannot be read.
+
+The receipt is read by one pure function, `read_receipt`. From the raw receipt
+and the configuration, it returns either a complete valid reading or
+"unreadable", and nothing is written or decided before it returns. Only a valid
+reading may update `blocked-phases.json` or close an incident.
+
+- Required: `schema` and `updated_ns`.
+- Required: `state`, one of `running`, `idle` or `pending`, the states DMK's
+  worker writes.
+- Required: `phases`. Each phase is `capture`, `organization` or `index`, with a
+  `state` of `idle`, `complete`, `pending` or `deferred`.
+- Optional: a phase's `reason_code` and `alert_id`.
+- `started_ns` is required when `worker_daily_utc` is set.
+- No phase at all is valid only while `running`, at the worker's first checkpoint.
+
+A run in progress is not evidence of recovery, so it never closes an open
+incident; the incident it holds stays open. A oneshot worker is judged when its
+unit is no longer active and the receipt is finished. A continuous worker is
+judged once a phase has finished.
+
+An open incident closes only on a finished valid reading whose `updated_ns` is
+later than the incident's `source_at`. `source_at` is in whole seconds on this
+host's realtime clock, the one DMK uses for `updated_ns`, so it counts from the
+following second. A receipt written before the incident opened therefore never
+closes it. A stored incident without a usable `source_at` closes on any
+finished valid healthy reading, as before. A `blocked-phases.json` that is not
+a list of phase names is unreadable, like the receipt. Receipts may be up to
+1 MiB, which leaves room for hundreds of set-aside batches.
+
+An operational outbox that is not created yet makes a healthy observation
+unreadable, but never replaces a confirmed failure. Receipt age still detects
+overdue observation; an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.
 The observer never starts the worker or retries a request.
 
@@ -82,8 +121,14 @@ Malformed bindings/journals remain unreadable; their errors are never projected.
 
 For an authorized daily calendar, select `worker_daily_utc: "00:00"` and a positive
 `worker_cadence_grace_seconds` (at most 86400). After that grace window, a worker
-receipt whose `started_ns` predates the expected invocation reports stale with a
-missed-invocation summary. Receipt updates alone cannot hide a missing run.
+receipt whose `started_ns` predates the expected invocation reports stale. Its
+summary says what was measured, that no run started at the expected daily time,
+and names no cause. Receipt updates alone cannot hide a missing run. A run that
+stopped without finishing and also missed the day's start says both. This is the
+notice that covers a worker timer that was switched off or lost: the observer
+does not read the timer, so a stopped timer shows up at the first expected run
+that does not happen, at most a day plus `worker_cadence_grace_seconds` later.
+Capture resumes from its cursor, so the delay loses nothing.
 These cadence fields join the immutable observer binding. This selects observation
 policy only; it installs no HMK timer and initiates no recovery or paid request.
 

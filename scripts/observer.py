@@ -23,6 +23,41 @@ ACTIONS={
     'observation_unreadable':'Repair the safe observation route; preserve source journals.',
 }
 
+# The worker receipt (worker-status.json), read by one pure function. Domains are DMK's writer's:
+# the receipt state is 'running' (memory_worker.run's first checkpoint, memory_runtime's backup
+# step), then 'idle' or 'pending' (the end of memory_worker.run); a phase state is 'idle',
+# 'complete', 'pending' or 'deferred' (memory_worker.run's phase receipts, from
+# portable_producer.process_once, maintain_index_once and account_reconciliation.process_once).
+RECEIPT_MAX_BYTES=1<<20  # ample: a receipt lists set-aside batches (hundreds are legitimate)
+RECEIPT_STATES={'running','idle','pending'}
+PHASE_STATES={'idle','complete','pending','deferred'}
+PHASE_NAMES={'capture','organization','index'}
+def read_receipt(raw,config,now_ns):
+    """The raw receipt and the configuration give a complete valid reading, or None (unreadable).
+    Pure: nothing is written or decided here, and the caller writes and decides nothing before.
+    Required: schema; updated_ns (an integer, not after now + 60 s); state in RECEIPT_STATES;
+    phases, an object of PHASE_NAMES, each an object with state in PHASE_STATES and optional
+    reason_code and alert_id (text or null); started_ns when worker_daily_utc is configured
+    (otherwise optional, an integer when present). No phase at all only while running: the
+    worker's first checkpoint is the only write without one."""
+    def integer(value): return type(value) is int and 0<=value<=now_ns+60_000_000_000
+    def member(value,domain): return isinstance(value,str) and value in domain
+    try:
+        if len(raw)>RECEIPT_MAX_BYTES: return None
+        worker=json.loads(raw)
+    except (ValueError,RecursionError): return None
+    if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
+            or not integer(worker.get('updated_ns')) or not member(worker.get('state'),RECEIPT_STATES)):
+        return None
+    started=worker.get('started_ns')
+    if (config.get('worker_daily_utc') is not None or started is not None) and not integer(started): return None
+    phases=worker.get('phases')
+    if not isinstance(phases,dict) or not (phases or worker['state']=='running'): return None
+    for name,receipt in phases.items():
+        if (name not in PHASE_NAMES or not isinstance(receipt,dict) or not member(receipt.get('state'),PHASE_STATES)
+                or not all(receipt.get(k) is None or isinstance(receipt[k],str) for k in ('reason_code','alert_id'))):
+            return None
+    return worker
 def atomic(path,value):
     import tempfile
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -145,9 +180,20 @@ class Observer:
             if result.get('revision')!=revision or result.get('incident_id')!=value['incident_id']: raise Unavailable()
             with self.db: self.db.execute('UPDATE projections SET accepted=1 WHERE id=? AND revision=?',(value['incident_id'],revision))
         return revision
+    def missed_invocation(self,worker):
+        """True when no worker run started at today's expected time (None if no daily time is set)."""
+        daily=self.config.get('worker_daily_utc')
+        if daily is None: return None
+        hour,minute=map(int,daily.split(':'))
+        now=time.time(); scheduled=int(now)//86400*86400+hour*3600+minute*60
+        if now<scheduled+self.config['worker_cadence_grace_seconds']: scheduled-=86400
+        return worker['started_ns']//1_000_000_000<scheduled  # required by read_receipt
     def source_state(self):
         source=None
         self.observation_kind=None
+        self.recovered=False  # only a finished reading may close an open incident (observation_incident)
+        self.reading_ns=None  # that reading's updated_ns: it must be later than the incident's opening
+        failed=False  # the unit itself confirms a failed run: no receipt is needed to say so
         try:
             properties=None
             unit=self.config.get('worker_unit')
@@ -156,8 +202,14 @@ class Observer:
                 if self.config.get('worker_systemd_scope','user')=='user': command.append('--user')
                 command.extend(['show',unit,'--property=LoadState,Type,ActiveState,Result,ExecMainCode,ExecMainStatus'])
                 observed=subprocess.run(command,capture_output=True,text=True,timeout=2)
-                if observed.returncode and not observed.stdout: return 'observation_unreadable',source
                 properties=dict(line.split('=',1) for line in observed.stdout.splitlines() if '=' in line)
+                # A failed or incomplete reply proves nothing about the worker.
+                if observed.returncode or not {'LoadState','Type','ActiveState','Result','ExecMainCode','ExecMainStatus'} <= set(properties):
+                    return 'observation_unreadable',source
+                oneshot=self.config.get('worker_mode','continuous')=='oneshot'
+                failed=(properties['LoadState']=='loaded' and properties['ActiveState'] not in ('active','activating')
+                        and (not oneshot or (properties['Type']=='oneshot' and properties['Result']!='success'
+                             and not (properties['Result']=='exit-code' and properties['ExecMainStatus']=='2'))))
             path=Path(self.config['worker_state_dir'])/'worker-status.json'
             if not path.exists():
                 if properties and properties.get('LoadState')=='loaded' and properties.get('ActiveState')=='failed':
@@ -165,23 +217,22 @@ class Observer:
                     return 'worker_stopped',source
                 self.observation_kind='unobserved'
                 return 'observation_unreadable',source
-            raw=path.read_bytes()
-            if len(raw)>16384: raise ValueError()
-            worker=json.loads(raw)
-            if worker.get('schema')!='hmk.worker-status/v1' or type(worker.get('updated_ns')) is not int or worker['updated_ns']<0: raise ValueError()
+            worker=read_receipt(path.read_bytes(),self.config,time.time_ns())
+            if worker is None: raise ValueError()  # nothing was written or decided from it
             source=worker['updated_ns']//1000000000
-            if source>int(time.time())+60: raise ValueError()
             if unit:
                 if properties.get('LoadState')!='loaded': return 'observation_unreadable',source
                 active=properties.get('ActiveState')
                 if self.config.get('worker_mode','continuous')=='oneshot':
                     if properties.get('Type')!='oneshot': return 'observation_unreadable',source
                     if active not in ('active','activating'):
-                        # Successful inactive units may be garbage-collected and
-                        # reloaded with code 0: the fresh HMK receipt is required.
-                        # Exit 2 preserves pending work, not a lost worker.
+                        # A finished run is judged by what the unit declares: Result=success
+                        # means systemd counted its exit as success (SuccessExitStatus may
+                        # include 2, the worker's "work remains"), whatever the status.
+                        # Successful inactive units may be garbage-collected and reloaded
+                        # with code 0: the fresh HMK receipt is required.
+                        # Exit 2 without that declaration preserves pending work, not a lost worker.
                         success=(properties.get('Result')=='success' and
-                                 properties.get('ExecMainStatus')=='0' and
                                  properties.get('ExecMainCode') in ('0','1'))
                         pending=(properties.get('Result')=='exit-code' and
                                  properties.get('ExecMainCode')=='1' and
@@ -190,19 +241,24 @@ class Observer:
                         completed=((success or pending) and
                                    active in ('inactive','failed') and
                                    worker.get('state') in ('pending','idle'))
-                        if not completed: return 'worker_stopped',source
+                        if not completed:
+                            # A stopped run must not hide a missed daily start: both are said.
+                            if self.missed_invocation(worker):
+                                self.observation_kind='missed_invocation_after_stop'
+                                return 'observation_stale',source
+                            return 'worker_stopped',source
                 elif active not in ('active','activating'): return 'worker_stopped',source
             age=time.time()-source
             if worker.get('state')=='running' and age>self.config['stalled_seconds']: return 'worker_stalled',source
             if age>self.config['source_freshness_seconds']: return 'observation_stale',source
-            if worker.get('state') not in ('running','pending','idle'): raise ValueError()
             # Finite budget exhaustion is normal; a retained phase failure is not.
             # Keep it open across a new invocation's empty/running projection:
             # starting a retry does not establish recovery of the blocked phase.
             blocked_path=self.state/'blocked-phases.json'
-            blocked=set(json.loads(blocked_path.read_text())) if blocked_path.exists() else set()
-            for phase,receipt in worker.get('phases',{}).items():
-                if phase not in {'capture','organization','index'}: raise ValueError()
+            blocked=json.loads(blocked_path.read_text()) if blocked_path.exists() else []
+            if not isinstance(blocked,list) or not all(isinstance(p,str) and p in PHASE_NAMES for p in blocked): raise ValueError()
+            blocked=set(blocked)
+            for phase,receipt in worker['phases'].items():
                 if receipt.get('state') in {'idle','complete'}:
                     blocked.discard(phase)
                 elif (receipt.get('state') in {'pending','deferred'} and not receipt.get('alert_id')
@@ -214,23 +270,33 @@ class Observer:
             if blocked:
                 self.observation_kind='phase_pending'
                 return 'worker_stalled',source
-            daily=self.config.get('worker_daily_utc')
-            if daily is not None:
-                hour,minute=map(int,daily.split(':'))
-                now=time.time(); scheduled=int(now)//86400*86400+hour*3600+minute*60
-                if now<scheduled+self.config['worker_cadence_grace_seconds']: scheduled-=86400
-                started=worker.get('started_ns')
-                if type(started) is not int or started<0 or started>time.time_ns()+60_000_000_000:
-                    return 'observation_unreadable',source
-                if started//1_000_000_000<scheduled:
-                    self.observation_kind='missed_invocation'
-                    return 'observation_stale',source
+            if self.missed_invocation(worker):
+                self.observation_kind='missed_invocation'
+                return 'observation_stale',source
+            # A run in progress is not evidence of recovery. A oneshot worker is judged when its run has
+            # finished (unit no longer active: until the new run's first checkpoint the receipt may still
+            # be the previous run's); a continuous worker when a phase has finished.
+            self.reading_ns=worker['updated_ns']
+            if self.config.get('worker_mode','continuous')=='oneshot':
+                self.recovered=(not unit or properties['ActiveState'] not in ('active','activating')) and worker['state']!='running'
+            else:
+                self.recovered=bool(worker['phases'])
             return 'healthy',source
-        except (OSError,ValueError,subprocess.TimeoutExpired): return 'observation_unreadable',source
+        except (OSError,ValueError,subprocess.TimeoutExpired):
+            # The receipt cannot be read, but a failure the unit confirms is never hidden by that.
+            return ('worker_stopped' if failed else 'observation_unreadable'),source
     def observation_incident(self,code,source):
         # Persist recurrence identity separately; ticks do not create new alerts.
         path=self.state/'source-incident.json'
         prior=json.loads(path.read_text()) if path.exists() else None
+        if prior and prior['processing_state']=='open' and code=='healthy':
+            # Only a finished reading written after the incident was opened closes it (source_at, whole
+            # seconds on this host's realtime clock, DMK's updated_ns clock: from the second after). An
+            # incident stored without a usable source_at closes on any finished healthy reading.
+            opened=prior.get('source_at')
+            after=(opened+1)*1_000_000_000 if type(opened) is int and opened>=0 else None
+            if not getattr(self,'recovered',True) or (after is not None and (getattr(self,'reading_ns',None) or 0)<=after):
+                self.project(prior); return prior['problem_code']
         if code=='healthy':
             if prior and prior['processing_state']=='open':
                 prior.update(processing_state='resolved',updated_at=int(time.time()),summary='Safe worker observation restored.',severity='info')
@@ -242,8 +308,13 @@ class Observer:
                  'launch_failure':'HMK worker launch failed before publishing a receipt.',
                  'capture_unreadable':'HMK capture supervision cannot be read; source coverage is unconfirmed.',
                  'phase_pending':'Memory processing is blocked on retained phase work; inspect and explicitly recover the producer.',
-                 'missed_invocation':'HMK worker missed its selected daily invocation.'}.get(detail,
+                 'missed_invocation':'No HMK worker run started at the expected daily time.',
+                 'missed_invocation_after_stop':'No HMK worker run started at the expected daily time, and the last run stopped without finishing.'}.get(detail,
                  'Worker observation requires attention: '+code.replace('_',' ')+'.')
+        if code=='observation_unreadable' and prior and prior['processing_state']=='open':
+            # A read with a part missing (any way of failing) neither closes nor changes what is open;
+            # only a complete healthy read closes it. A confirmed failure is not unreadable: it is said.
+            self.project(prior); return
         if prior and prior['processing_state']=='open' and prior['problem_code']==code:
             if prior['summary']!=summary:
                 prior.update(summary=summary,updated_at=int(time.time()))
@@ -400,11 +471,12 @@ class Observer:
                 if cursor is None: break
             else: raise ValueError('source projection capacity exceeded')
         except (OSError,ValueError,sqlite3.Error):
-            code='observation_unreadable'; self.observation_kind=None
+            if code=='healthy':  # an outbox that cannot be read never hides a confirmed failure
+                code='observation_unreadable'; self.observation_kind=None
         except Unavailable: service='unavailable'
         try:
             if service=='available':
-                self.observation_incident(code,source)
+                code=self.observation_incident(code,source) or code
                 if self.config.get('capture_state_dir') is not None:
                     from capture_supervisor import safe_projection
                     for record in safe_projection(self.config['capture_state_dir'],self.config['capture_binding_sha256'])['items']:
