@@ -75,7 +75,9 @@ supervision is unreadable, and so is a failed, incomplete or timed-out
 incident that is already open neither closes nor changes on it, and only a
 complete healthy read closes it. Nor does it hide a confirmed failure: a failed
 run that the unit confirms is reported as worker_stopped even while the receipt
-cannot be read. Receipt age still detects overdue observation;
+cannot be read. A receipt that is not an object, or has a field of the wrong
+type, is unreadable in the same way. An operational outbox that is not created yet
+makes a healthy observation unreadable, but never replaces a confirmed failure. Receipt age still detects overdue observation;
 an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.
 The observer never starts the worker or retries a request.

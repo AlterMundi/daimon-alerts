@@ -464,6 +464,50 @@ class WorkerResult(unittest.TestCase):
                             self.assertEqual((after['problem_code'],after['processing_state']),('worker_stopped','open'))
                             if prior is self.STOPPED: self.assertEqual(after['incident_id'],prior['incident_id'])
                         if after: self.assertEqual(self.published[-1],after)
+    def test_a_receipt_of_the_wrong_shape_is_unreadable_and_never_hides_a_confirmed_failure(self):
+        from observer import atomic
+        good=json.loads(json.dumps(dict(schema='hmk.worker-status/v1',state='pending',
+            started_ns=self.STARTED*1_000_000_000,updated_ns=self.UPDATED*1_000_000_000,phases={})))
+        shapes=dict(null=None,list=[good],string='worker',phases_list=dict(good,phases=[]),
+                    phase_not_object=dict(good,phases={'capture':'complete'}),
+                    reason_code_list=dict(good,phases={'capture':dict(state='pending',reason_code=['x'])}),
+                    time_string=dict(good,updated_ns=str(self.UPDATED*1_000_000_000)),
+                    time_bool=dict(good,updated_ns=True),started_string=dict(good,started_ns='0'),
+                    state_number=dict(good,state=1))
+        unread=dict(self.STOPPED,incident_id='observation-unreadable',problem_code='observation_unreadable',
+                    summary='Worker observation requires attention: observation unreadable.')
+        for name,content in shapes.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                Path(directory,'worker-status.json').write_text(json.dumps(content))
+                atomic(observer.state/'source-incident.json',unread)
+                self.assertEqual(self.observe(observer),'observation_unreadable')  # good unit: unchanged
+                self.assertEqual(self.incident(observer),unread)
+                self.assertEqual(self.observe(observer,self.FAILED),'worker_stopped')  # failed unit: said
+                stopped=self.incident(observer)
+                self.assertEqual((stopped['problem_code'],stopped['processing_state']),('worker_stopped','open'))
+                self.assertEqual(self.published[-1],stopped)
+    def test_an_outbox_not_yet_created_never_hides_a_confirmed_failure(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            database=Path(directory,'capture.sqlite'); sqlite3.connect(database).close()
+            observer.inbox=type('Inbox',(),{'connect':lambda self:sqlite3.connect(database)})()
+            calls=[]
+            observer.client=type('Client',(),{'call':lambda self,*a:calls.append(a)})()
+            observer.embedding_incident=lambda:None
+            observer.config.update(receiving_scope='fictional-human')
+            def tick(service):
+                with patch('observer.subprocess.run',side_effect=systemd(service)), \
+                        patch('observer.time.time',return_value=self.NOW), patch('observer.time.time_ns',return_value=self.NOW*1_000_000_000):
+                    return observer.tick()
+            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
+            self.assertEqual(self.published[-1]['problem_code'],'worker_stopped')
+            self.assertEqual(calls[-1][2]['source_state'],'worker_stopped')
+            # A healthy worker with no outbox yet is still unreadable, and the open stop stays as it is.
+            opened=self.incident(observer)
+            self.assertEqual(tick(self.SERVICE)['source_state'],'observation_unreadable')
+            self.assertEqual(self.incident(observer),opened)
     def test_a_stopped_run_that_also_missed_the_daily_start_says_both(self):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)

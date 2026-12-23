@@ -186,7 +186,16 @@ class Observer:
             raw=path.read_bytes()
             if len(raw)>16384: raise ValueError()
             worker=json.loads(raw)
-            if worker.get('schema')!='hmk.worker-status/v1' or type(worker.get('updated_ns')) is not int or worker['updated_ns']<0: raise ValueError()
+            # The receipt and every field read from it have their expected type, or it is unreadable.
+            phases=worker.get('phases',{}) if isinstance(worker,dict) else None
+            if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
+                    or type(worker.get('updated_ns')) is not int or worker['updated_ns']<0
+                    or not isinstance(worker.get('state'),str)
+                    or ('started_ns' in worker and type(worker['started_ns']) is not int)
+                    or not isinstance(phases,dict)
+                    or not all(isinstance(r,dict) and all(isinstance(r.get(k),(str,type(None)))
+                               for k in ('state','reason_code','alert_id')) for r in phases.values())):
+                raise ValueError()
             source=worker['updated_ns']//1000000000
             if source>int(time.time())+60: raise ValueError()
             if unit:
@@ -428,7 +437,8 @@ class Observer:
                 if cursor is None: break
             else: raise ValueError('source projection capacity exceeded')
         except (OSError,ValueError,sqlite3.Error):
-            code='observation_unreadable'; self.observation_kind=None
+            if code=='healthy':  # an outbox that cannot be read never hides a confirmed failure
+                code='observation_unreadable'; self.observation_kind=None
         except Unavailable: service='unavailable'
         try:
             if service=='available':
