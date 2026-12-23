@@ -327,4 +327,151 @@ class RetainedPhaseSupervision(unittest.TestCase):
             write('pending', {'capture':dict(state='complete'), 'index':dict(state='complete')})
             self.assertEqual(restored.source_state()[0], 'healthy')
 
-if __name__=='__main__': unittest.main(defaultTest=['FiniteSupervision','ObserverHTTP','RetainedPhaseSupervision'],verbosity=2)
+def systemd(service):
+    """A stand-in for `systemctl show`: the service's properties, or a read that fails its own way."""
+    def show(command,**_):
+        if callable(service): return service(command)
+        return subprocess.CompletedProcess(command,0,'\n'.join(f'{k}={v}' for k,v in service.items()),'')
+    return show
+
+class WorkerResult(unittest.TestCase):
+    """The daily worker as observed on 2026-12-23: a run systemd counted as success (exit 2, work
+    remains). A read with a part missing never declares recovery and never hides a confirmed failure."""
+    # The run started 02:14:00Z and wrote its receipt at 02:17:26Z; observed at 03:19:59Z.
+    STARTED=1797992040; UPDATED=1797992246; NOW=1797995999
+    # `systemctl --user show hmk-memory-worker.service` as printed that day.
+    SERVICE=dict(Type='oneshot',SuccessExitStatus='',Result='success',ExecMainCode='1',ExecMainStatus='2',
+                 LoadState='loaded',ActiveState='inactive')
+    FAILED=dict(SERVICE,Result='exit-code',ExecMainStatus='1',ActiveState='failed')
+    UNREADABLE={
+        'bus_unreachable':lambda command:subprocess.CompletedProcess(command,1,'','Failed to connect to bus: No medium found'),
+        'incomplete_reply':lambda command:subprocess.CompletedProcess(command,0,'LoadState=loaded\nType=oneshot\nActiveState=inactive\n',''),
+        'timeout':lambda command:(_ for _ in ()).throw(subprocess.TimeoutExpired(command,2))}
+    STOPPED=dict(incident_id='observation-90cf1458bb1341029ec8aac651460eca',operation_id='hmk-observer',
+        phase='observation',severity='error',problem_code='worker_stopped',
+        summary='Worker observation requires attention: worker stopped.',
+        action='Inspect the worker service and retained pending work; recovery is explicit.',
+        source_at=1797992288,updated_at=1797992288,processing_state='open',work_preserved=True)
+    def observer(self,directory):
+        observer=Observer.__new__(Observer)
+        observer.state=Path(directory)
+        observer.config=dict(observer_id='hmk-observer',worker_state_dir=directory,
+            worker_unit='hmk-memory-worker.service',worker_mode='oneshot',worker_systemd_scope='user',
+            source_freshness_seconds=90000,stalled_seconds=1800,worker_daily_utc='11:00',
+            worker_cadence_grace_seconds=2400)
+        self.receipt(observer)
+        self.published=[]  # every incident projected to the alerts service, as sent
+        observer.project=lambda fields:self.published.append(json.loads(json.dumps(fields))) or 1
+        return observer
+    def receipt(self,observer,readable=True):
+        Path(observer.state,'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',
+            state='pending',started_ns=self.STARTED*1_000_000_000,updated_ns=self.UPDATED*1_000_000_000,
+            phases={'capture':dict(state='complete'),'index':dict(state='complete'),
+                    'organization':dict(state='idle',reason_code='accounts_current')})) if readable else '{not json')
+    def observe(self,observer,service=None,now=None):
+        now=self.NOW if now is None else now
+        with patch('observer.subprocess.run',side_effect=systemd(self.SERVICE if service is None else service)), \
+                patch('observer.time.time',return_value=now), patch('observer.time.time_ns',return_value=now*1_000_000_000):
+            code,source=observer.source_state()
+            observer.observation_incident(code,source)
+        return code
+    def incident(self,observer):
+        path=observer.state/'source-incident.json'
+        return json.loads(path.read_text()) if path.exists() else None
+    def test_a_run_systemd_counted_as_success_is_healthy_and_the_open_incident_withdraws(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            from observer import atomic
+            atomic(observer.state/'source-incident.json',self.STOPPED)  # as it stands on the host
+            self.assertEqual(self.observe(observer),'healthy')
+            incident=self.incident(observer)
+            self.assertEqual((incident['incident_id'],incident['processing_state']),(self.STOPPED['incident_id'],'resolved'))
+            self.assertEqual(self.published[-1],incident)  # the published incident is resolved too
+            self.assertEqual(self.observe(observer),'healthy')  # the next tick changes nothing
+            self.assertEqual(self.incident(observer),incident)
+    def test_a_run_systemd_did_not_count_as_success_still_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            for service in (self.FAILED,dict(self.SERVICE,Result='signal',ExecMainCode='2',ExecMainStatus='9',ActiveState='failed'),
+                            dict(self.SERVICE,Result='timeout',ActiveState='failed')):
+                self.assertEqual(self.observe(observer,service),'worker_stopped')
+            # The legacy reading stays: exit 2 that systemd called a failure, with work pending.
+            self.assertEqual(self.observe(observer,dict(self.SERVICE,Result='exit-code',ActiveState='failed')),'healthy')
+    def test_an_open_stop_meeting_an_unreadable_service_stays_open_and_unchanged(self):
+        for name,unreadable in self.UNREADABLE.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                self.assertEqual(self.observe(observer,self.FAILED),'worker_stopped')
+                opened=self.incident(observer)
+                for _ in range(2):
+                    self.assertEqual(self.observe(observer,unreadable),'observation_unreadable')
+                    self.assertEqual(self.incident(observer),opened)
+                    self.assertEqual(self.published[-1],opened)
+                self.assertEqual([p['incident_id'] for p in self.published],[opened['incident_id']]*3)
+                self.assertEqual(self.observe(observer),'healthy')  # only a complete healthy read closes it
+                self.assertEqual((self.published[-1]['incident_id'],self.published[-1]['processing_state']),
+                                 (opened['incident_id'],'resolved'))
+    def test_a_confirmed_failure_is_said_while_another_part_is_still_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            self.receipt(observer,readable=False)
+            self.assertEqual(self.observe(observer),'observation_unreadable')
+            unreadable=self.incident(observer)
+            self.assertEqual((unreadable['problem_code'],unreadable['processing_state']),('observation_unreadable','open'))
+            # The unit confirms a failed run while the receipt still cannot be read.
+            self.assertEqual(self.observe(observer,self.FAILED),'worker_stopped')
+            stopped=self.incident(observer)
+            self.assertEqual((stopped['problem_code'],stopped['processing_state']),('worker_stopped','open'))
+            self.assertEqual(self.published[-1],stopped)  # the published incident tells it
+            self.assertEqual(self.published[-2]['incident_id'],unreadable['incident_id'])
+            self.assertEqual(self.published[-2]['summary'],'Observation failure replaced by a newer diagnosed state.')
+            self.assertEqual(self.observe(observer,self.FAILED),'worker_stopped')
+            self.assertEqual(self.incident(observer),stopped)
+            for name,service in self.UNREADABLE.items():  # still partial: neither closes nor changes
+                self.assertEqual(self.observe(observer,service),'observation_unreadable')
+                self.assertEqual(self.incident(observer),stopped)
+            self.assertEqual(self.observe(observer),'observation_unreadable')  # good unit, receipt unreadable
+            self.assertEqual(self.incident(observer),stopped)
+            self.receipt(observer)
+            self.assertEqual(self.observe(observer),'healthy')
+            self.assertEqual((self.published[-1]['incident_id'],self.published[-1]['processing_state']),
+                             (stopped['incident_id'],'resolved'))
+    def test_every_combination_of_service_receipt_and_open_incident(self):
+        services=dict(good=self.SERVICE,failed=self.FAILED,**self.UNREADABLE)
+        unread=dict(self.STOPPED,incident_id='observation-unreadable',problem_code='observation_unreadable',
+                    summary='Worker observation requires attention: observation unreadable.')
+        from observer import atomic
+        for sname,service in services.items():
+            for readable in (True,False):
+                for prior in (None,self.STOPPED,unread):
+                    with self.subTest(service=sname,receipt=readable,prior=prior and prior['problem_code']), \
+                            tempfile.TemporaryDirectory() as directory:
+                        observer=self.observer(directory)
+                        self.receipt(observer,readable)
+                        if prior: atomic(observer.state/'source-incident.json',prior)
+                        code=self.observe(observer,service)
+                        expected=('worker_stopped' if sname=='failed' else
+                                  'healthy' if sname=='good' and readable else 'observation_unreadable')
+                        self.assertEqual(code,expected)
+                        after=self.incident(observer)
+                        if expected=='observation_unreadable' and prior:
+                            self.assertEqual(after,prior)  # neither closed nor changed
+                        elif expected=='observation_unreadable':
+                            self.assertEqual((after['problem_code'],after['processing_state']),('observation_unreadable','open'))
+                        elif expected=='healthy':
+                            self.assertEqual(after and after['processing_state'],prior and 'resolved')
+                        else:
+                            self.assertEqual((after['problem_code'],after['processing_state']),('worker_stopped','open'))
+                            if prior is self.STOPPED: self.assertEqual(after['incident_id'],prior['incident_id'])
+                        if after: self.assertEqual(self.published[-1],after)
+    def test_a_stopped_run_that_also_missed_the_daily_start_says_both(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            # 2026-12-24 11:59:59Z: no run started at that day's 11:00Z.
+            code=self.observe(observer,self.FAILED,now=self.NOW+86400+8*3600+40*60)
+            self.assertEqual((code,observer.observation_kind),('observation_stale','missed_invocation_after_stop'))
+            summary=self.incident(observer)['summary']
+            self.assertIn('No HMK worker run started at the expected daily time',summary)
+            self.assertIn('the last run stopped without finishing',summary)
+
+if __name__=='__main__': unittest.main(defaultTest=['FiniteSupervision','ObserverHTTP','RetainedPhaseSupervision','WorkerResult'],verbosity=2)

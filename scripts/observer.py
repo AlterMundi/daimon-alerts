@@ -145,9 +145,21 @@ class Observer:
             if result.get('revision')!=revision or result.get('incident_id')!=value['incident_id']: raise Unavailable()
             with self.db: self.db.execute('UPDATE projections SET accepted=1 WHERE id=? AND revision=?',(value['incident_id'],revision))
         return revision
+    def missed_invocation(self,worker):
+        """True when no worker run started at today's expected time (None if no daily time is set)."""
+        daily=self.config.get('worker_daily_utc')
+        if daily is None: return None
+        hour,minute=map(int,daily.split(':'))
+        now=time.time(); scheduled=int(now)//86400*86400+hour*3600+minute*60
+        if now<scheduled+self.config['worker_cadence_grace_seconds']: scheduled-=86400
+        started=worker.get('started_ns')
+        if type(started) is not int or started<0 or started>time.time_ns()+60_000_000_000:
+            raise ValueError()
+        return started//1_000_000_000<scheduled
     def source_state(self):
         source=None
         self.observation_kind=None
+        failed=False  # the unit itself confirms a failed run: no receipt is needed to say so
         try:
             properties=None
             unit=self.config.get('worker_unit')
@@ -156,8 +168,14 @@ class Observer:
                 if self.config.get('worker_systemd_scope','user')=='user': command.append('--user')
                 command.extend(['show',unit,'--property=LoadState,Type,ActiveState,Result,ExecMainCode,ExecMainStatus'])
                 observed=subprocess.run(command,capture_output=True,text=True,timeout=2)
-                if observed.returncode and not observed.stdout: return 'observation_unreadable',source
                 properties=dict(line.split('=',1) for line in observed.stdout.splitlines() if '=' in line)
+                # A failed or incomplete reply proves nothing about the worker.
+                if observed.returncode or not {'LoadState','Type','ActiveState','Result','ExecMainCode','ExecMainStatus'} <= set(properties):
+                    return 'observation_unreadable',source
+                oneshot=self.config.get('worker_mode','continuous')=='oneshot'
+                failed=(properties['LoadState']=='loaded' and properties['ActiveState'] not in ('active','activating')
+                        and (not oneshot or (properties['Type']=='oneshot' and properties['Result']!='success'
+                             and not (properties['Result']=='exit-code' and properties['ExecMainStatus']=='2'))))
             path=Path(self.config['worker_state_dir'])/'worker-status.json'
             if not path.exists():
                 if properties and properties.get('LoadState')=='loaded' and properties.get('ActiveState')=='failed':
@@ -177,11 +195,13 @@ class Observer:
                 if self.config.get('worker_mode','continuous')=='oneshot':
                     if properties.get('Type')!='oneshot': return 'observation_unreadable',source
                     if active not in ('active','activating'):
-                        # Successful inactive units may be garbage-collected and
-                        # reloaded with code 0: the fresh HMK receipt is required.
-                        # Exit 2 preserves pending work, not a lost worker.
+                        # A finished run is judged by what the unit declares: Result=success
+                        # means systemd counted its exit as success (SuccessExitStatus may
+                        # include 2, the worker's "work remains"), whatever the status.
+                        # Successful inactive units may be garbage-collected and reloaded
+                        # with code 0: the fresh HMK receipt is required.
+                        # Exit 2 without that declaration preserves pending work, not a lost worker.
                         success=(properties.get('Result')=='success' and
-                                 properties.get('ExecMainStatus')=='0' and
                                  properties.get('ExecMainCode') in ('0','1'))
                         pending=(properties.get('Result')=='exit-code' and
                                  properties.get('ExecMainCode')=='1' and
@@ -190,7 +210,12 @@ class Observer:
                         completed=((success or pending) and
                                    active in ('inactive','failed') and
                                    worker.get('state') in ('pending','idle'))
-                        if not completed: return 'worker_stopped',source
+                        if not completed:
+                            # A stopped run must not hide a missed daily start: both are said.
+                            if self.missed_invocation(worker):
+                                self.observation_kind='missed_invocation_after_stop'
+                                return 'observation_stale',source
+                            return 'worker_stopped',source
                 elif active not in ('active','activating'): return 'worker_stopped',source
             age=time.time()-source
             if worker.get('state')=='running' and age>self.config['stalled_seconds']: return 'worker_stalled',source
@@ -214,19 +239,17 @@ class Observer:
             if blocked:
                 self.observation_kind='phase_pending'
                 return 'worker_stalled',source
-            daily=self.config.get('worker_daily_utc')
-            if daily is not None:
-                hour,minute=map(int,daily.split(':'))
-                now=time.time(); scheduled=int(now)//86400*86400+hour*3600+minute*60
-                if now<scheduled+self.config['worker_cadence_grace_seconds']: scheduled-=86400
-                started=worker.get('started_ns')
-                if type(started) is not int or started<0 or started>time.time_ns()+60_000_000_000:
-                    return 'observation_unreadable',source
-                if started//1_000_000_000<scheduled:
-                    self.observation_kind='missed_invocation'
-                    return 'observation_stale',source
+            try:
+                missed=self.missed_invocation(worker)
+            except ValueError:
+                return 'observation_unreadable',source
+            if missed:
+                self.observation_kind='missed_invocation'
+                return 'observation_stale',source
             return 'healthy',source
-        except (OSError,ValueError,subprocess.TimeoutExpired): return 'observation_unreadable',source
+        except (OSError,ValueError,subprocess.TimeoutExpired):
+            # The receipt cannot be read, but a failure the unit confirms is never hidden by that.
+            return ('worker_stopped' if failed else 'observation_unreadable'),source
     def observation_incident(self,code,source):
         # Persist recurrence identity separately; ticks do not create new alerts.
         path=self.state/'source-incident.json'
@@ -242,8 +265,13 @@ class Observer:
                  'launch_failure':'HMK worker launch failed before publishing a receipt.',
                  'capture_unreadable':'HMK capture supervision cannot be read; source coverage is unconfirmed.',
                  'phase_pending':'Memory processing is blocked on retained phase work; inspect and explicitly recover the producer.',
-                 'missed_invocation':'HMK worker missed its selected daily invocation.'}.get(detail,
+                 'missed_invocation':'No HMK worker run started at the expected daily time.',
+                 'missed_invocation_after_stop':'No HMK worker run started at the expected daily time, and the last run stopped without finishing.'}.get(detail,
                  'Worker observation requires attention: '+code.replace('_',' ')+'.')
+        if code=='observation_unreadable' and prior and prior['processing_state']=='open':
+            # A read with a part missing (any way of failing) neither closes nor changes what is open;
+            # only a complete healthy read closes it. A confirmed failure is not unreadable: it is said.
+            self.project(prior); return
         if prior and prior['processing_state']=='open' and prior['problem_code']==code:
             if prior['summary']!=summary:
                 prior.update(summary=summary,updated_at=int(time.time()))
