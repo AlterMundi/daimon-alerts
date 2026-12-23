@@ -67,7 +67,7 @@ class ObserverHTTP(unittest.TestCase):
         failed_path,failed=begin(capture,digest,1)
         failed.update(state='failed',reason='hook_timeout',source_ref='b'*64,event='Stop');finish(failed_path,failed)
         inbox=Inbox(self.directory/'inbox.sqlite',{'subject':'fictional'});Alerts(inbox)
-        worker=self.directory/'worker';worker.mkdir();(worker/'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='idle')))
+        worker=self.directory/'worker';worker.mkdir();(worker/'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='idle',phases={'capture':dict(state='idle')})))
         cfg=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),hmk_source=str(HMK),producer_id='fictional-hmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(worker),source_freshness_seconds=60,stalled_seconds=1,capture_state_dir=str(capture),capture_binding_sha256=digest)
         prior={k:v for k,v in cfg.items() if k not in ('capture_state_dir','capture_binding_sha256')}
         prior['state_dir']=str(self.directory/'prior-observer')
@@ -145,7 +145,7 @@ class ObserverHTTP(unittest.TestCase):
         self.path.write_text(json.dumps(self.config)); self.start()
         token=self.directory/'producer-token'; token.write_text(self.tokens['producer']); token.chmod(0o600)
         state=self.directory/'worker'; state.mkdir()
-        worker=state/'worker-status.json'; worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending')))
+        worker=state/'worker-status.json'; worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending',phases={'capture':dict(state='complete')})))
         sys.path.insert(0,str(HMK/'scripts'))
         from capture_inbox import Inbox
         from provider_status import Alerts,ProviderProblem
@@ -164,7 +164,7 @@ class ObserverHTTP(unittest.TestCase):
         alerts.resolve('fictional-operation'); observer.tick()
         self.assertEqual(self.call('GET','/v1/incidents')[1]['items'][0]['projection']['processing_state'],'resolved')
         self.assertEqual(len(self.pending()),2)
-        worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns()-3_000_000_000,state='running')))
+        worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns()-3_000_000_000,state='running',phases={})))
         self.assertEqual(observer.tick()['source_state'],'worker_stalled')
         self.assertEqual(len(self.pending()),3)
         observer.tick(); self.assertEqual(len(self.pending()),3)
@@ -198,7 +198,7 @@ class FiniteSupervision(unittest.TestCase):
             midnight=int(time.time())//86400*86400; now=midnight+3600
             path=Path(directory)/'worker-status.json'
             def write(start):
-                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',
+                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},
                     updated_ns=now*1_000_000_000,started_ns=start*1_000_000_000)))
             with patch('observer.subprocess.run',return_value=result()), patch('observer.time.time',return_value=now), patch('observer.time.time_ns',return_value=now*1_000_000_000):
                 write(midnight-3600)
@@ -209,7 +209,7 @@ class FiniteSupervision(unittest.TestCase):
             # During the grace window, yesterday's selected invocation suffices.
             write(midnight-3600)
             with patch('observer.subprocess.run',return_value=result()), patch('observer.time.time',return_value=midnight+1200), patch('observer.time.time_ns',return_value=(midnight+1200)*1_000_000_000):
-                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',updated_ns=(midnight+1200)*1_000_000_000,started_ns=(midnight-3600)*1_000_000_000)))
+                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},updated_ns=(midnight+1200)*1_000_000_000,started_ns=(midnight-3600)*1_000_000_000)))
                 self.assertEqual(observer.source_state()[0],'healthy')
 
     def test_completed_pending_failed_and_overdue(self):
@@ -221,7 +221,7 @@ class FiniteSupervision(unittest.TestCase):
                                  worker_mode='oneshot',worker_systemd_scope='system',
                                  source_freshness_seconds=60,stalled_seconds=10)
             def write(state='idle',age=0):
-                worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',
+                worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',phases={'capture':dict(state='complete')},
                     updated_ns=time.time_ns()-age*1_000_000_000,state=state)))
             def observed(**changes):
                 values=dict(LoadState='loaded',Type='oneshot',ActiveState='inactive',
@@ -487,20 +487,59 @@ class WorkerResult(unittest.TestCase):
                 stopped=self.incident(observer)
                 self.assertEqual((stopped['problem_code'],stopped['processing_state']),('worker_stopped','open'))
                 self.assertEqual(self.published[-1],stopped)
-    def test_an_outbox_not_yet_created_never_hides_a_confirmed_failure(self):
+    def ticking(self,observer,outbox=False):
+        """tick() over a stand-in journal (with or without its alert table) and service."""
         import sqlite3
+        database=observer.state/'capture.sqlite'
+        with sqlite3.connect(database) as con:
+            if outbox: con.execute('CREATE TABLE IF NOT EXISTS operational_alerts(id TEXT)')
+        observer.inbox=type('Inbox',(),{'connect':lambda self:sqlite3.connect(database)})()
+        observer.provider=type('Provider',(),{'safe_projection':lambda self,inbox,after,limit:dict(items=[],next_cursor=None)})()
+        calls=[]
+        observer.client=type('Client',(),{'call':lambda self,*a:calls.append(a)})()
+        observer.embedding_incident=lambda:None
+        observer.config.update(receiving_scope='fictional-human')
+        def tick(service):
+            with patch('observer.subprocess.run',side_effect=systemd(service)), \
+                    patch('observer.time.time',return_value=self.NOW), patch('observer.time.time_ns',return_value=self.NOW*1_000_000_000):
+                return observer.tick()
+        return tick,calls
+    def test_every_field_the_decision_reads_is_required_or_optional_in_one_place(self):
+        """Through tick(): a failed unit opens worker_stopped; the recovered unit with a receipt that
+        misses a required field (or has it null) is unreadable, and the incident stays open."""
+        base=dict(schema='hmk.worker-status/v1',state='pending',started_ns=self.STARTED*1_000_000_000,
+                  updated_ns=self.UPDATED*1_000_000_000,phases={'capture':dict(state='complete')})
+        bad=dict(phase_without_state=dict(base,phases={'capture':dict(reason_code='x')}),
+                 phase_state_null=dict(base,phases={'capture':dict(state=None)}),
+                 phases_missing={k:v for k,v in base.items() if k!='phases'},
+                 phases_empty_pending=dict(base,phases={}),phases_empty_idle=dict(base,state='idle',phases={}),
+                 phases_null=dict(base,phases=None),state_missing={k:v for k,v in base.items() if k!='state'},
+                 state_null=dict(base,state=None),updated_missing={k:v for k,v in base.items() if k!='updated_ns'},
+                 schema_missing={k:v for k,v in base.items() if k!='schema'})
+        for name,content in bad.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                Path(directory,'worker-status.json').write_text(json.dumps(content))
+                tick,calls=self.ticking(observer,outbox=True)
+                self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
+                opened=self.incident(observer)
+                self.assertEqual((opened['problem_code'],opened['processing_state']),('worker_stopped','open'))
+                for _ in range(2):
+                    self.assertEqual(tick(self.SERVICE)['source_state'],'observation_unreadable')
+                    self.assertEqual(self.incident(observer),opened)
+                    self.assertEqual(self.published[-1],opened)
+        # Optional fields may be absent or null; a running start with no phase yet is what the worker writes.
+        for content,service in ((dict(base,phases={'capture':dict(state='complete',reason_code=None,alert_id=None)}),self.SERVICE),
+                                (dict(base,state='running',phases={},updated_ns=(self.NOW-60)*1_000_000_000),dict(self.SERVICE,ActiveState='active'))):
+            with tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                Path(directory,'worker-status.json').write_text(json.dumps(content))
+                tick,_=self.ticking(observer,outbox=True)
+                self.assertEqual(tick(service)['source_state'],'healthy')
+    def test_an_outbox_not_yet_created_never_hides_a_confirmed_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)
-            database=Path(directory,'capture.sqlite'); sqlite3.connect(database).close()
-            observer.inbox=type('Inbox',(),{'connect':lambda self:sqlite3.connect(database)})()
-            calls=[]
-            observer.client=type('Client',(),{'call':lambda self,*a:calls.append(a)})()
-            observer.embedding_incident=lambda:None
-            observer.config.update(receiving_scope='fictional-human')
-            def tick(service):
-                with patch('observer.subprocess.run',side_effect=systemd(service)), \
-                        patch('observer.time.time',return_value=self.NOW), patch('observer.time.time_ns',return_value=self.NOW*1_000_000_000):
-                    return observer.tick()
+            tick,calls=self.ticking(observer)
             self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
             self.assertEqual(self.published[-1]['problem_code'],'worker_stopped')
             self.assertEqual(calls[-1][2]['source_state'],'worker_stopped')

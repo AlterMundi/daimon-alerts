@@ -75,8 +75,14 @@ supervision is unreadable, and so is a failed, incomplete or timed-out
 incident that is already open neither closes nor changes on it, and only a
 complete healthy read closes it. Nor does it hide a confirmed failure: a failed
 run that the unit confirms is reported as worker_stopped even while the receipt
-cannot be read. A receipt that is not an object, or has a field of the wrong
-type, is unreadable in the same way. An operational outbox that is not created yet
+cannot be read. A receipt that is not an object, misses a required field or has
+a field of the wrong type is unreadable in the same way. The fields the decision
+reads are listed once in `observer.py` (`RECEIPT_FIELDS`, `PHASE_FIELDS`).
+`schema`, `updated_ns`, `state` and `phases` are required, and so is a text
+`state` in every phase. `started_ns` (needed for the daily-start check), and a
+phase's `reason_code` and `alert_id`, are optional. No phase at all is read
+only as the start of a run (`state: running`, which DMK's worker writes before
+its first phase). A finished run always reports at least one phase. An operational outbox that is not created yet
 makes a healthy observation unreadable, but never replaces a confirmed failure. Receipt age still detects overdue observation;
 an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.

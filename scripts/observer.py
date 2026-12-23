@@ -23,6 +23,23 @@ ACTIONS={
     'observation_unreadable':'Repair the safe observation route; preserve source journals.',
 }
 
+# Every field of the worker receipt (worker-status.json) the health decision reads, in one place:
+# (type, required). A missing required field is treated like a wrong-typed one: the receipt is
+# unreadable. An optional field may be absent or null; when present otherwise it has its type.
+RECEIPT_FIELDS={'schema':(str,True),'updated_ns':(int,True),'state':(str,True),'phases':(dict,True),
+                'started_ns':(int,False)}  # started_ns: the daily-start check also requires it
+PHASE_FIELDS={'state':(str,True),'reason_code':(str,False),'alert_id':(str,False)}
+def well_formed(value,fields):
+    def typed(item,kind): return isinstance(item,kind) and not (kind is int and isinstance(item,bool))
+    return isinstance(value,dict) and all(typed(value[k],kind) if k in value and (required or value[k] is not None)
+                                          else not required for k,(kind,required) in fields.items())
+def valid_receipt(worker):
+    """The receipt has every required field with its type, and every phase too. No phase at all is
+    what the worker writes only at the start of a run (state running, phases {}); a finished run
+    always reports at least one phase, so an empty one at any other state is unreadable."""
+    return (well_formed(worker,RECEIPT_FIELDS) and worker['schema']=='hmk.worker-status/v1'
+            and worker['updated_ns']>=0 and (worker['phases'] or worker['state']=='running')
+            and all(well_formed(receipt,PHASE_FIELDS) for receipt in worker['phases'].values()))
 def atomic(path,value):
     import tempfile
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -186,16 +203,7 @@ class Observer:
             raw=path.read_bytes()
             if len(raw)>16384: raise ValueError()
             worker=json.loads(raw)
-            # The receipt and every field read from it have their expected type, or it is unreadable.
-            phases=worker.get('phases',{}) if isinstance(worker,dict) else None
-            if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
-                    or type(worker.get('updated_ns')) is not int or worker['updated_ns']<0
-                    or not isinstance(worker.get('state'),str)
-                    or ('started_ns' in worker and type(worker['started_ns']) is not int)
-                    or not isinstance(phases,dict)
-                    or not all(isinstance(r,dict) and all(isinstance(r.get(k),(str,type(None)))
-                               for k in ('state','reason_code','alert_id')) for r in phases.values())):
-                raise ValueError()
+            if not valid_receipt(worker): raise ValueError()  # see RECEIPT_FIELDS
             source=worker['updated_ns']//1000000000
             if source>int(time.time())+60: raise ValueError()
             if unit:
@@ -235,7 +243,7 @@ class Observer:
             # starting a retry does not establish recovery of the blocked phase.
             blocked_path=self.state/'blocked-phases.json'
             blocked=set(json.loads(blocked_path.read_text())) if blocked_path.exists() else set()
-            for phase,receipt in worker.get('phases',{}).items():
+            for phase,receipt in worker['phases'].items():
                 if phase not in {'capture','organization','index'}: raise ValueError()
                 if receipt.get('state') in {'idle','complete'}:
                     blocked.discard(phase)
