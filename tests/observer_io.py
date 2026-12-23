@@ -638,35 +638,41 @@ class WorkerResult(unittest.TestCase):
                 self.assertEqual(tick(recovered)['source_state'],'healthy')
                 self.assertEqual((self.incident(observer)['incident_id'],self.incident(observer)['processing_state']),
                                  (opened['incident_id'],'resolved'))
-    def test_a_unit_failure_confirmed_again_moves_the_evidence_later(self):
-        with tempfile.TemporaryDirectory() as directory:
-            observer=self.observer(directory)
-            tick,_=self.ticking(observer,outbox=True)
-            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
-            opened=self.incident(observer)
-            self.write(observer,self.valid())  # after the opening ...
-            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')  # ... but before this failure
-            self.assertEqual(tick(self.SERVICE)['source_state'],'worker_stopped')
-            self.assertEqual(self.incident(observer),opened)
-            self.write(observer,self.valid())
-            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
-            self.assertEqual(self.incident(observer)['processing_state'],'resolved')
-    def test_an_older_incident_without_an_opening_time_is_opened_at_the_first_tick(self):
+    def test_an_incident_without_a_usable_opening_closes_on_a_finished_healthy_reading(self):
         from observer import atomic
-        with tempfile.TemporaryDirectory() as directory:
-            observer=self.observer(directory)
-            tick,_=self.ticking(observer,outbox=True)
-            older={k:v for k,v in self.STOPPED.items() if k!='source_at'}
-            atomic(observer.state/'source-incident.json',older)
-            self.write(observer,self.valid())  # written before this observer first met the incident
-            first=self.clock
-            self.assertEqual(tick(self.SERVICE)['source_state'],'worker_stopped')
-            self.assertEqual(json.loads((observer.state/'incident-evidence.json').read_text()),
-                             dict(incident_id=older['incident_id'],after_ns=first*1_000_000_000))
-            self.assertEqual(self.incident(observer),older)
-            self.write(observer,self.valid())  # the next finished run closes it
-            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
-            self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+        for name,older in (('missing',{k:v for k,v in self.STOPPED.items() if k!='source_at'}),
+                           ('null',dict(self.STOPPED,source_at=None)),('string',dict(self.STOPPED,source_at='x'))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                tick,_=self.ticking(observer,outbox=True)
+                atomic(observer.state/'source-incident.json',older)
+                self.write(observer,self.valid(state='running',phases={}))  # a run in progress: still open
+                self.assertEqual(tick(dict(self.SERVICE,ActiveState='active'))['source_state'],'worker_stopped')
+                self.write(observer,self.valid())  # as main does: a finished healthy reading closes it
+                self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+                self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+                self.assertEqual(sorted(p.name for p in observer.state.iterdir() if p.name.endswith('.json')),
+                                 ['source-incident.json','status.json','worker-status.json'])
+    def test_no_auxiliary_file_stops_a_confirmed_failure_from_being_published(self):
+        """blocked-phases.json missing, corrupt, null, of the wrong shape or unwritable: tick() completes
+        and a confirmed failure is published (and a healthy unit reads unreadable, never healthy)."""
+        import os
+        for name in ('missing','corrupt','null','object','list_of_numbers','unwritable'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                tick,_=self.ticking(observer,outbox=True)
+                blocked=observer.state/'blocked-phases.json'
+                self.write(observer,self.valid(state='pending',phases=dict(self.valid()['phases'],
+                    capture=dict(state='pending',reason_code='phase_failed'))))
+                content={'corrupt':'[not json','null':'null','object':'{}','list_of_numbers':'[1]'}.get(name)
+                if content is not None: blocked.write_text(content)
+                if name=='unwritable': blocked.mkdir()  # cannot be replaced by a file
+                self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
+                self.assertEqual(self.published[-1]['problem_code'],'worker_stopped')
+                if name!='missing':
+                    self.assertIn(tick(self.SERVICE)['source_state'],('observation_unreadable','worker_stopped'))
+                    self.assertEqual(self.incident(observer)['processing_state'],'open')
+                if name=='unwritable': os.rmdir(blocked)
     def test_a_receipt_with_hundreds_of_set_aside_batches_is_read(self):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)
