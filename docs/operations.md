@@ -75,7 +75,9 @@ supervision is unreadable, and so is a failed, incomplete or timed-out
 incident that is already open neither closes nor changes on it, and only a
 complete healthy read closes it. Nor does it hide a confirmed failure: a failed
 run that the unit confirms is reported as worker_stopped even while the receipt
-cannot be read. The receipt is read by one pure function, `read_receipt`. From the raw receipt
+cannot be read.
+
+The receipt is read by one pure function, `read_receipt`. From the raw receipt
 and the configuration, it returns either a complete valid reading or
 "unreadable", and nothing is written or decided before it returns. Only a valid
 reading may update `blocked-phases.json` or close an incident.
@@ -92,9 +94,11 @@ reading may update `blocked-phases.json` or close an incident.
 A run in progress is not evidence of recovery, so it never closes an open
 incident; the incident it holds stays open. A oneshot worker is judged when its
 unit is no longer active and the receipt is finished. A continuous worker is
-judged once a phase has finished. An operational outbox that is not created yet
-makes a healthy observation unreadable, but never replaces a confirmed failure. Receipt age still detects overdue observation;
-an active timer does not certify the last worker invocation. Select freshness
+judged once a phase has finished.
+
+An operational outbox that is not created yet makes a healthy observation
+unreadable, but never replaces a confirmed failure. Receipt age still detects
+overdue observation; an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.
 The observer never starts the worker or retries a request.
 
