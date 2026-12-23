@@ -23,23 +23,40 @@ ACTIONS={
     'observation_unreadable':'Repair the safe observation route; preserve source journals.',
 }
 
-# Every field of the worker receipt (worker-status.json) the health decision reads, in one place:
-# (type, required). A missing required field is treated like a wrong-typed one: the receipt is
-# unreadable. An optional field may be absent or null; when present otherwise it has its type.
-RECEIPT_FIELDS={'schema':(str,True),'updated_ns':(int,True),'state':(str,True),'phases':(dict,True),
-                'started_ns':(int,False)}  # started_ns: the daily-start check also requires it
-PHASE_FIELDS={'state':(str,True),'reason_code':(str,False),'alert_id':(str,False)}
-def well_formed(value,fields):
-    def typed(item,kind): return isinstance(item,kind) and not (kind is int and isinstance(item,bool))
-    return isinstance(value,dict) and all(typed(value[k],kind) if k in value and (required or value[k] is not None)
-                                          else not required for k,(kind,required) in fields.items())
-def valid_receipt(worker):
-    """The receipt has every required field with its type, and every phase too. No phase at all is
-    what the worker writes only at the start of a run (state running, phases {}); a finished run
-    always reports at least one phase, so an empty one at any other state is unreadable."""
-    return (well_formed(worker,RECEIPT_FIELDS) and worker['schema']=='hmk.worker-status/v1'
-            and worker['updated_ns']>=0 and (worker['phases'] or worker['state']=='running')
-            and all(well_formed(receipt,PHASE_FIELDS) for receipt in worker['phases'].values()))
+# The worker receipt (worker-status.json), read by one pure function. Domains are DMK's writer's:
+# the receipt state is 'running' (memory_worker.run's first checkpoint, memory_runtime's backup
+# step), then 'idle' or 'pending' (the end of memory_worker.run); a phase state is 'idle',
+# 'complete', 'pending' or 'deferred' (memory_worker.run's phase receipts, from
+# portable_producer.process_once, maintain_index_once and account_reconciliation.process_once).
+RECEIPT_STATES={'running','idle','pending'}
+PHASE_STATES={'idle','complete','pending','deferred'}
+PHASE_NAMES={'capture','organization','index'}
+def read_receipt(raw,config,now_ns):
+    """The raw receipt and the configuration give a complete valid reading, or None (unreadable).
+    Pure: nothing is written or decided here, and the caller writes and decides nothing before.
+    Required: schema; updated_ns (an integer, not after now + 60 s); state in RECEIPT_STATES;
+    phases, an object of PHASE_NAMES, each an object with state in PHASE_STATES and optional
+    reason_code and alert_id (text or null); started_ns when worker_daily_utc is configured
+    (otherwise optional, an integer when present). No phase at all only while running: the
+    worker's first checkpoint is the only write without one."""
+    def integer(value): return type(value) is int and 0<=value<=now_ns+60_000_000_000
+    def member(value,domain): return isinstance(value,str) and value in domain
+    try:
+        if len(raw)>16384: return None
+        worker=json.loads(raw)
+    except (ValueError,RecursionError): return None
+    if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
+            or not integer(worker.get('updated_ns')) or not member(worker.get('state'),RECEIPT_STATES)):
+        return None
+    started=worker.get('started_ns')
+    if (config.get('worker_daily_utc') is not None or started is not None) and not integer(started): return None
+    phases=worker.get('phases')
+    if not isinstance(phases,dict) or not (phases or worker['state']=='running'): return None
+    for name,receipt in phases.items():
+        if (name not in PHASE_NAMES or not isinstance(receipt,dict) or not member(receipt.get('state'),PHASE_STATES)
+                or not all(receipt.get(k) is None or isinstance(receipt[k],str) for k in ('reason_code','alert_id'))):
+            return None
+    return worker
 def atomic(path,value):
     import tempfile
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -169,13 +186,11 @@ class Observer:
         hour,minute=map(int,daily.split(':'))
         now=time.time(); scheduled=int(now)//86400*86400+hour*3600+minute*60
         if now<scheduled+self.config['worker_cadence_grace_seconds']: scheduled-=86400
-        started=worker.get('started_ns')
-        if type(started) is not int or started<0 or started>time.time_ns()+60_000_000_000:
-            raise ValueError()
-        return started//1_000_000_000<scheduled
+        return worker['started_ns']//1_000_000_000<scheduled  # required by read_receipt
     def source_state(self):
         source=None
         self.observation_kind=None
+        self.recovered=False  # only a finished reading may close an open incident (observation_incident)
         failed=False  # the unit itself confirms a failed run: no receipt is needed to say so
         try:
             properties=None
@@ -200,12 +215,9 @@ class Observer:
                     return 'worker_stopped',source
                 self.observation_kind='unobserved'
                 return 'observation_unreadable',source
-            raw=path.read_bytes()
-            if len(raw)>16384: raise ValueError()
-            worker=json.loads(raw)
-            if not valid_receipt(worker): raise ValueError()  # see RECEIPT_FIELDS
+            worker=read_receipt(path.read_bytes(),self.config,time.time_ns())
+            if worker is None: raise ValueError()  # nothing was written or decided from it
             source=worker['updated_ns']//1000000000
-            if source>int(time.time())+60: raise ValueError()
             if unit:
                 if properties.get('LoadState')!='loaded': return 'observation_unreadable',source
                 active=properties.get('ActiveState')
@@ -237,14 +249,12 @@ class Observer:
             age=time.time()-source
             if worker.get('state')=='running' and age>self.config['stalled_seconds']: return 'worker_stalled',source
             if age>self.config['source_freshness_seconds']: return 'observation_stale',source
-            if worker.get('state') not in ('running','pending','idle'): raise ValueError()
             # Finite budget exhaustion is normal; a retained phase failure is not.
             # Keep it open across a new invocation's empty/running projection:
             # starting a retry does not establish recovery of the blocked phase.
             blocked_path=self.state/'blocked-phases.json'
             blocked=set(json.loads(blocked_path.read_text())) if blocked_path.exists() else set()
             for phase,receipt in worker['phases'].items():
-                if phase not in {'capture','organization','index'}: raise ValueError()
                 if receipt.get('state') in {'idle','complete'}:
                     blocked.discard(phase)
                 elif (receipt.get('state') in {'pending','deferred'} and not receipt.get('alert_id')
@@ -256,13 +266,16 @@ class Observer:
             if blocked:
                 self.observation_kind='phase_pending'
                 return 'worker_stalled',source
-            try:
-                missed=self.missed_invocation(worker)
-            except ValueError:
-                return 'observation_unreadable',source
-            if missed:
+            if self.missed_invocation(worker):
                 self.observation_kind='missed_invocation'
                 return 'observation_stale',source
+            # A run in progress is not evidence of recovery. A oneshot worker is judged when its run has
+            # finished (unit no longer active: until the new run's first checkpoint the receipt may still
+            # be the previous run's); a continuous worker when a phase has finished.
+            if self.config.get('worker_mode','continuous')=='oneshot':
+                self.recovered=(not unit or properties['ActiveState'] not in ('active','activating')) and worker['state']!='running'
+            else:
+                self.recovered=bool(worker['phases'])
             return 'healthy',source
         except (OSError,ValueError,subprocess.TimeoutExpired):
             # The receipt cannot be read, but a failure the unit confirms is never hidden by that.
@@ -271,6 +284,8 @@ class Observer:
         # Persist recurrence identity separately; ticks do not create new alerts.
         path=self.state/'source-incident.json'
         prior=json.loads(path.read_text()) if path.exists() else None
+        if code=='healthy' and prior and prior['processing_state']=='open' and not getattr(self,'recovered',True):
+            self.project(prior); return prior['problem_code']  # a run in progress keeps it open
         if code=='healthy':
             if prior and prior['processing_state']=='open':
                 prior.update(processing_state='resolved',updated_at=int(time.time()),summary='Safe worker observation restored.',severity='info')
@@ -450,7 +465,7 @@ class Observer:
         except Unavailable: service='unavailable'
         try:
             if service=='available':
-                self.observation_incident(code,source)
+                code=self.observation_incident(code,source) or code
                 if self.config.get('capture_state_dir') is not None:
                     from capture_supervisor import safe_projection
                     for record in safe_projection(self.config['capture_state_dir'],self.config['capture_binding_sha256'])['items']:

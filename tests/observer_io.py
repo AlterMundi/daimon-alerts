@@ -504,23 +504,39 @@ class WorkerResult(unittest.TestCase):
                     patch('observer.time.time',return_value=self.NOW), patch('observer.time.time_ns',return_value=self.NOW*1_000_000_000):
                 return observer.tick()
         return tick,calls
-    def test_every_field_the_decision_reads_is_required_or_optional_in_one_place(self):
-        """Through tick(): a failed unit opens worker_stopped; the recovered unit with a receipt that
-        misses a required field (or has it null) is unreadable, and the incident stays open."""
-        base=dict(schema='hmk.worker-status/v1',state='pending',started_ns=self.STARTED*1_000_000_000,
-                  updated_ns=self.UPDATED*1_000_000_000,phases={'capture':dict(state='complete')})
-        bad=dict(phase_without_state=dict(base,phases={'capture':dict(reason_code='x')}),
-                 phase_state_null=dict(base,phases={'capture':dict(state=None)}),
-                 phases_missing={k:v for k,v in base.items() if k!='phases'},
-                 phases_empty_pending=dict(base,phases={}),phases_empty_idle=dict(base,state='idle',phases={}),
-                 phases_null=dict(base,phases=None),state_missing={k:v for k,v in base.items() if k!='state'},
-                 state_null=dict(base,state=None),updated_missing={k:v for k,v in base.items() if k!='updated_ns'},
-                 schema_missing={k:v for k,v in base.items() if k!='schema'})
+    def valid(self,**changes):
+        """A receipt that reads healthy with a recovered unit: each test changes one thing."""
+        value=dict(schema='hmk.worker-status/v1',state='idle',started_ns=self.STARTED*1_000_000_000,
+                   updated_ns=(self.NOW-60)*1_000_000_000,
+                   phases={'capture':dict(state='idle'),'organization':dict(state='idle',reason_code='accounts_current'),
+                           'index':dict(state='complete')})
+        value.update(changes)
+        return value
+    def write(self,observer,value):
+        Path(observer.state,'worker-status.json').write_text(json.dumps(value))
+    def test_the_base_receipt_is_healthy_and_every_mutation_is_unreadable_and_keeps_the_incident(self):
+        """Through tick(): a failed unit opens worker_stopped; the recovered unit with the base receipt
+        changed in one field is unreadable and the incident stays open; the base itself closes it."""
+        def without(key): return {k:v for k,v in self.valid().items() if k!=key}
+        def phase(**c): return self.valid(phases=dict(self.valid()['phases'],capture=c))
+        bad=dict(capture_state_empty=phase(state=''),capture_state_failed=phase(state='failed'),
+                 capture_state_missing=phase(reason_code='x'),capture_state_null=phase(state=None),
+                 capture_state_number=phase(state=1),capture_reason_list=phase(state='idle',reason_code=['x']),
+                 capture_alert_number=phase(state='pending',alert_id=7),unknown_phase=self.valid(phases={'backup':dict(state='idle')}),
+                 receipt_state_complete=self.valid(state='complete'),receipt_state_empty=self.valid(state=''),
+                 receipt_state_missing=without('state'),receipt_state_list=self.valid(state=['idle']),
+                 phases_missing=without('phases'),phases_null=self.valid(phases=None),phases_list=self.valid(phases=[]),
+                 phases_empty_idle=self.valid(phases={}),phases_empty_pending=self.valid(state='pending',phases={}),
+                 started_missing_with_daily_check=without('started_ns'),started_string=self.valid(started_ns='0'),
+                 started_future=self.valid(started_ns=(self.NOW+3600)*1_000_000_000),
+                 updated_missing=without('updated_ns'),updated_bool=self.valid(updated_ns=True),
+                 updated_future=self.valid(updated_ns=(self.NOW+3600)*1_000_000_000),schema_missing=without('schema'),
+                 null=None,list=[self.valid()],string='worker')
         for name,content in bad.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 observer=self.observer(directory)
-                Path(directory,'worker-status.json').write_text(json.dumps(content))
-                tick,calls=self.ticking(observer,outbox=True)
+                self.write(observer,content)
+                tick,_=self.ticking(observer,outbox=True)
                 self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
                 opened=self.incident(observer)
                 self.assertEqual((opened['problem_code'],opened['processing_state']),('worker_stopped','open'))
@@ -528,14 +544,66 @@ class WorkerResult(unittest.TestCase):
                     self.assertEqual(tick(self.SERVICE)['source_state'],'observation_unreadable')
                     self.assertEqual(self.incident(observer),opened)
                     self.assertEqual(self.published[-1],opened)
-        # Optional fields may be absent or null; a running start with no phase yet is what the worker writes.
-        for content,service in ((dict(base,phases={'capture':dict(state='complete',reason_code=None,alert_id=None)}),self.SERVICE),
-                                (dict(base,state='running',phases={},updated_ns=(self.NOW-60)*1_000_000_000),dict(self.SERVICE,ActiveState='active'))):
-            with tempfile.TemporaryDirectory() as directory:
-                observer=self.observer(directory)
-                Path(directory,'worker-status.json').write_text(json.dumps(content))
-                tick,_=self.ticking(observer,outbox=True)
-                self.assertEqual(tick(service)['source_state'],'healthy')
+                self.assertFalse((observer.state/'blocked-phases.json').exists())
+                self.write(observer,self.valid())
+                self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+                self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+        with tempfile.TemporaryDirectory() as directory:  # optional fields may be absent or null
+            observer=self.observer(directory)
+            self.write(observer,self.valid(phases={'capture':dict(state='complete',reason_code=None,alert_id=None)}))
+            self.assertEqual(self.ticking(observer,outbox=True)[0](self.SERVICE)['source_state'],'healthy')
+            observer.config.pop('worker_daily_utc')
+            self.write(observer,without('started_ns'))  # without the daily check started_ns is optional
+            self.assertEqual(self.ticking(observer,outbox=True)[0](self.SERVICE)['source_state'],'healthy')
+    def test_an_incomplete_read_erases_no_evidence_and_a_run_in_progress_closes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            tick,_=self.ticking(observer,outbox=True)
+            blocked=observer.state/'blocked-phases.json'
+            active=dict(self.SERVICE,ActiveState='active')
+            # A retained phase failure opens worker_stalled.
+            self.write(observer,self.valid(state='pending',phases=dict(self.valid()['phases'],
+                capture=dict(state='pending',reason_code='phase_failed'))))
+            self.assertEqual(tick(self.SERVICE)['source_state'],'worker_stalled')
+            opened=self.incident(observer)
+            self.assertEqual(json.loads(blocked.read_text()),['capture'])
+            # Capture complete but no started_ns while the daily check is set: unreadable, nothing erased.
+            receipt=self.valid(); receipt.pop('started_ns'); self.write(observer,receipt)
+            self.assertEqual(tick(self.SERVICE)['source_state'],'observation_unreadable')
+            self.assertEqual(json.loads(blocked.read_text()),['capture'])
+            self.assertEqual(self.incident(observer),opened)
+            # The next run starts (no phase yet): still stalled on the retained phase.
+            self.write(observer,self.valid(state='running',phases={}))
+            self.assertEqual(tick(active)['source_state'],'worker_stalled')
+            self.assertEqual(self.incident(observer),opened)
+            # Capture finishes within the run: the phase is released, but a run in progress closes nothing.
+            self.write(observer,self.valid(state='running',phases={'capture':dict(state='complete')}))
+            self.assertEqual(tick(active)['source_state'],'worker_stalled')
+            self.assertEqual(json.loads(blocked.read_text()),[])
+            self.assertEqual(self.incident(observer),opened)
+            # The finished run closes it.
+            self.write(observer,self.valid())
+            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+            self.assertEqual((self.published[-1]['incident_id'],self.published[-1]['processing_state']),
+                             (opened['incident_id'],'resolved'))
+    def test_a_stopped_worker_stays_stopped_while_the_next_run_is_in_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            tick,calls=self.ticking(observer,outbox=True)
+            self.write(observer,self.valid(state='pending'))
+            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
+            opened=self.incident(observer)
+            active=dict(self.SERVICE,ActiveState='active')
+            for receipt in (self.valid(state='pending'),  # the new run has not written its first checkpoint
+                            self.valid(state='running',phases={}),
+                            self.valid(state='running',phases={'capture':dict(state='complete')})):
+                self.write(observer,receipt)
+                self.assertEqual(tick(active)['source_state'],'worker_stopped')  # what stays open is said
+                self.assertEqual(self.incident(observer),opened)
+                self.assertEqual(calls[-1][2]['source_state'],'worker_stopped')
+            self.write(observer,self.valid())
+            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+            self.assertEqual(self.incident(observer)['processing_state'],'resolved')
     def test_an_outbox_not_yet_created_never_hides_a_confirmed_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)

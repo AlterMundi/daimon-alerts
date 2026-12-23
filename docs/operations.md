@@ -75,14 +75,24 @@ supervision is unreadable, and so is a failed, incomplete or timed-out
 incident that is already open neither closes nor changes on it, and only a
 complete healthy read closes it. Nor does it hide a confirmed failure: a failed
 run that the unit confirms is reported as worker_stopped even while the receipt
-cannot be read. A receipt that is not an object, misses a required field or has
-a field of the wrong type is unreadable in the same way. The fields the decision
-reads are listed once in `observer.py` (`RECEIPT_FIELDS`, `PHASE_FIELDS`).
-`schema`, `updated_ns`, `state` and `phases` are required, and so is a text
-`state` in every phase. `started_ns` (needed for the daily-start check), and a
-phase's `reason_code` and `alert_id`, are optional. No phase at all is read
-only as the start of a run (`state: running`, which DMK's worker writes before
-its first phase). A finished run always reports at least one phase. An operational outbox that is not created yet
+cannot be read. The receipt is read by one pure function, `read_receipt`. From the raw receipt
+and the configuration, it returns either a complete valid reading or
+"unreadable", and nothing is written or decided before it returns. Only a valid
+reading may update `blocked-phases.json` or close an incident.
+
+- Required: `schema` and `updated_ns`.
+- Required: `state`, one of `running`, `idle` or `pending`, the states DMK's
+  worker writes.
+- Required: `phases`. Each phase is `capture`, `organization` or `index`, with a
+  `state` of `idle`, `complete`, `pending` or `deferred`.
+- Optional: a phase's `reason_code` and `alert_id`.
+- `started_ns` is required when `worker_daily_utc` is set.
+- No phase at all is valid only while `running`, at the worker's first checkpoint.
+
+A run in progress is not evidence of recovery, so it never closes an open
+incident; the incident it holds stays open. A oneshot worker is judged when its
+unit is no longer active and the receipt is finished. A continuous worker is
+judged once a phase has finished. An operational outbox that is not created yet
 makes a healthy observation unreadable, but never replaces a confirmed failure. Receipt age still detects overdue observation;
 an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.
