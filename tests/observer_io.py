@@ -337,8 +337,10 @@ def systemd(service):
 class WorkerResult(unittest.TestCase):
     """The daily worker as observed on 2026-12-23: a run systemd counted as success (exit 2, work
     remains). A read with a part missing never declares recovery and never hides a confirmed failure."""
-    # The run started 02:14:00Z and wrote its receipt at 02:17:26Z; observed at 03:19:59Z.
-    STARTED=1797992040; UPDATED=1797992246; NOW=1797995999
+    # The run after the install started 04:06:11Z and wrote its receipt at 04:06:22Z; observed at
+    # 04:10:00Z. The incident it withdraws was opened at 02:18:08Z (source_at), on the earlier run.
+    STARTED=1797998771; UPDATED=1797998782; NOW=1797999000
+    clock=NOW
     # `systemctl --user show hmk-memory-worker.service` as printed that day.
     SERVICE=dict(Type='oneshot',SuccessExitStatus='',Result='success',ExecMainCode='1',ExecMainStatus='2',
                  LoadState='loaded',ActiveState='inactive')
@@ -359,21 +361,23 @@ class WorkerResult(unittest.TestCase):
             worker_unit='hmk-memory-worker.service',worker_mode='oneshot',worker_systemd_scope='user',
             source_freshness_seconds=90000,stalled_seconds=1800,worker_daily_utc='11:00',
             worker_cadence_grace_seconds=2400)
+        self.clock=self.NOW  # each observation is a minute after the previous one
         self.receipt(observer)
         self.published=[]  # every incident projected to the alerts service, as sent
         observer.project=lambda fields:self.published.append(json.loads(json.dumps(fields))) or 1
         return observer
     def receipt(self,observer,readable=True):
         Path(observer.state,'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',
-            state='pending',started_ns=self.STARTED*1_000_000_000,updated_ns=self.UPDATED*1_000_000_000,
+            state='pending',started_ns=self.STARTED*1_000_000_000,updated_ns=(self.clock-1)*1_000_000_000,
             phases={'capture':dict(state='complete'),'index':dict(state='complete'),
                     'organization':dict(state='idle',reason_code='accounts_current')})) if readable else '{not json')
     def observe(self,observer,service=None,now=None):
-        now=self.NOW if now is None else now
+        now=self.clock if now is None else now
+        self.clock=now+60
         with patch('observer.subprocess.run',side_effect=systemd(self.SERVICE if service is None else service)), \
                 patch('observer.time.time',return_value=now), patch('observer.time.time_ns',return_value=now*1_000_000_000):
             code,source=observer.source_state()
-            observer.observation_incident(code,source)
+            code=observer.observation_incident(code,source) or code  # what tick() reports
         return code
     def incident(self,observer):
         path=observer.state/'source-incident.json'
@@ -382,7 +386,11 @@ class WorkerResult(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)
             from observer import atomic
-            atomic(observer.state/'source-incident.json',self.STOPPED)  # as it stands on the host
+            atomic(observer.state/'source-incident.json',self.STOPPED)  # as it stood on the host
+            self.receipt(observer)
+            receipt=json.loads((observer.state/'worker-status.json').read_text())
+            receipt.update(state='idle',updated_ns=1797998782616835374)  # the 04:06:22Z receipt, later than 02:18:08Z
+            (observer.state/'worker-status.json').write_text(json.dumps(receipt))
             self.assertEqual(self.observe(observer),'healthy')
             incident=self.incident(observer)
             self.assertEqual((incident['incident_id'],incident['processing_state']),(self.STOPPED['incident_id'],'resolved'))
@@ -395,7 +403,8 @@ class WorkerResult(unittest.TestCase):
             for service in (self.FAILED,dict(self.SERVICE,Result='signal',ExecMainCode='2',ExecMainStatus='9',ActiveState='failed'),
                             dict(self.SERVICE,Result='timeout',ActiveState='failed')):
                 self.assertEqual(self.observe(observer,service),'worker_stopped')
-            # The legacy reading stays: exit 2 that systemd called a failure, with work pending.
+            # The legacy reading stays: exit 2 that systemd called a failure, with work pending (a later run).
+            self.receipt(observer)
             self.assertEqual(self.observe(observer,dict(self.SERVICE,Result='exit-code',ActiveState='failed')),'healthy')
     def test_an_open_stop_meeting_an_unreadable_service_stays_open_and_unchanged(self):
         for name,unreadable in self.UNREADABLE.items():
@@ -408,6 +417,9 @@ class WorkerResult(unittest.TestCase):
                     self.assertEqual(self.incident(observer),opened)
                     self.assertEqual(self.published[-1],opened)
                 self.assertEqual([p['incident_id'] for p in self.published],[opened['incident_id']]*3)
+                self.assertEqual(self.observe(observer),'worker_stopped')  # the receipt predates the failure
+                self.assertEqual(self.incident(observer),opened)
+                self.receipt(observer)  # a run after it
                 self.assertEqual(self.observe(observer),'healthy')  # only a complete healthy read closes it
                 self.assertEqual((self.published[-1]['incident_id'],self.published[-1]['processing_state']),
                                  (opened['incident_id'],'resolved'))
@@ -500,14 +512,15 @@ class WorkerResult(unittest.TestCase):
         observer.embedding_incident=lambda:None
         observer.config.update(receiving_scope='fictional-human')
         def tick(service):
+            now=self.clock; self.clock+=60
             with patch('observer.subprocess.run',side_effect=systemd(service)), \
-                    patch('observer.time.time',return_value=self.NOW), patch('observer.time.time_ns',return_value=self.NOW*1_000_000_000):
+                    patch('observer.time.time',return_value=now), patch('observer.time.time_ns',return_value=now*1_000_000_000):
                 return observer.tick()
         return tick,calls
     def valid(self,**changes):
         """A receipt that reads healthy with a recovered unit: each test changes one thing."""
         value=dict(schema='hmk.worker-status/v1',state='idle',started_ns=self.STARTED*1_000_000_000,
-                   updated_ns=(self.NOW-60)*1_000_000_000,
+                   updated_ns=(self.clock-1)*1_000_000_000,
                    phases={'capture':dict(state='idle'),'organization':dict(state='idle',reason_code='accounts_current'),
                            'index':dict(state='complete')})
         value.update(changes)
@@ -604,6 +617,67 @@ class WorkerResult(unittest.TestCase):
             self.write(observer,self.valid())
             self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
             self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+    def test_a_receipt_written_before_the_failure_never_closes_the_incident(self):
+        """Rule without exception: only a finished valid reading whose updated_ns is later than the
+        incident's opening (or its last confirmation by a unit failure) closes it."""
+        continuous=dict(LoadState='loaded',Type='simple',ActiveState='failed',Result='exit-code',ExecMainCode='1',ExecMainStatus='1')
+        for mode,failed,recovered in (('oneshot',self.FAILED,self.SERVICE),
+                                      ('continuous',continuous,dict(continuous,ActiveState='activating',Result='success',ExecMainStatus='0'))):
+            with self.subTest(mode), tempfile.TemporaryDirectory() as directory:
+                observer=self.observer(directory)
+                observer.config['worker_mode']=mode
+                tick,calls=self.ticking(observer,outbox=True)
+                self.write(observer,self.valid())  # written before the failure, then left untouched
+                self.assertEqual(tick(failed)['source_state'],'worker_stopped')
+                opened=self.incident(observer)
+                for _ in range(2):
+                    self.assertEqual(tick(recovered)['source_state'],'worker_stopped')
+                    self.assertEqual(self.incident(observer),opened)
+                    self.assertEqual(self.published[-1],opened)
+                self.write(observer,self.valid())  # a run after the failure
+                self.assertEqual(tick(recovered)['source_state'],'healthy')
+                self.assertEqual((self.incident(observer)['incident_id'],self.incident(observer)['processing_state']),
+                                 (opened['incident_id'],'resolved'))
+    def test_a_unit_failure_confirmed_again_moves_the_evidence_later(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            tick,_=self.ticking(observer,outbox=True)
+            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')
+            opened=self.incident(observer)
+            self.write(observer,self.valid())  # after the opening ...
+            self.assertEqual(tick(self.FAILED)['source_state'],'worker_stopped')  # ... but before this failure
+            self.assertEqual(tick(self.SERVICE)['source_state'],'worker_stopped')
+            self.assertEqual(self.incident(observer),opened)
+            self.write(observer,self.valid())
+            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+            self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+    def test_an_older_incident_without_an_opening_time_is_opened_at_the_first_tick(self):
+        from observer import atomic
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            tick,_=self.ticking(observer,outbox=True)
+            older={k:v for k,v in self.STOPPED.items() if k!='source_at'}
+            atomic(observer.state/'source-incident.json',older)
+            self.write(observer,self.valid())  # written before this observer first met the incident
+            first=self.clock
+            self.assertEqual(tick(self.SERVICE)['source_state'],'worker_stopped')
+            self.assertEqual(json.loads((observer.state/'incident-evidence.json').read_text()),
+                             dict(incident_id=older['incident_id'],after_ns=first*1_000_000_000))
+            self.assertEqual(self.incident(observer),older)
+            self.write(observer,self.valid())  # the next finished run closes it
+            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+            self.assertEqual(self.incident(observer)['processing_state'],'resolved')
+    def test_a_receipt_with_hundreds_of_set_aside_batches_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer=self.observer(directory)
+            tick,_=self.ticking(observer,outbox=True)
+            aside=[dict(sequence=n,state='set_aside',reason='requested') for n in range(1,301)]
+            receipt=self.valid(set_aside=aside)
+            self.assertGreater(len(json.dumps(receipt)),16384)
+            self.write(observer,receipt)
+            self.assertEqual(tick(self.SERVICE)['source_state'],'healthy')
+            self.write(observer,self.valid(padding='x'*(1<<20)))
+            self.assertEqual(tick(self.SERVICE)['source_state'],'observation_unreadable')
     def test_an_outbox_not_yet_created_never_hides_a_confirmed_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             observer=self.observer(directory)

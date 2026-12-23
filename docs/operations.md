@@ -96,6 +96,18 @@ incident; the incident it holds stays open. A oneshot worker is judged when its
 unit is no longer active and the receipt is finished. A continuous worker is
 judged once a phase has finished.
 
+An open incident closes only on a finished valid reading whose `updated_ns` is
+later than the moment the incident was opened, or the moment a unit failure last
+confirmed it, whichever is later. There is no exception, so a receipt written
+before the failure never closes it. Both times come from this host's realtime
+clock, the one DMK uses for `updated_ns`. The opening is the incident's
+`source_at`, in whole seconds, so it counts from the following second.
+Confirmations are kept in `incident-evidence.json`. An older stored incident
+without `source_at` is treated as opened at the first tick of this observer that
+meets it. A false alarm raised after the fact therefore closes at the next
+finished run, at most a day later. Receipts may be up to 1 MiB, which leaves
+room for hundreds of set-aside batches.
+
 An operational outbox that is not created yet makes a healthy observation
 unreadable, but never replaces a confirmed failure. Receipt age still detects
 overdue observation; an active timer does not certify the last worker invocation. Select freshness

@@ -28,6 +28,7 @@ ACTIONS={
 # step), then 'idle' or 'pending' (the end of memory_worker.run); a phase state is 'idle',
 # 'complete', 'pending' or 'deferred' (memory_worker.run's phase receipts, from
 # portable_producer.process_once, maintain_index_once and account_reconciliation.process_once).
+RECEIPT_MAX_BYTES=1<<20  # ample: a receipt lists set-aside batches (hundreds are legitimate)
 RECEIPT_STATES={'running','idle','pending'}
 PHASE_STATES={'idle','complete','pending','deferred'}
 PHASE_NAMES={'capture','organization','index'}
@@ -42,7 +43,7 @@ def read_receipt(raw,config,now_ns):
     def integer(value): return type(value) is int and 0<=value<=now_ns+60_000_000_000
     def member(value,domain): return isinstance(value,str) and value in domain
     try:
-        if len(raw)>16384: return None
+        if len(raw)>RECEIPT_MAX_BYTES: return None
         worker=json.loads(raw)
     except (ValueError,RecursionError): return None
     if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
@@ -191,6 +192,8 @@ class Observer:
         source=None
         self.observation_kind=None
         self.recovered=False  # only a finished reading may close an open incident (observation_incident)
+        self.reading_ns=None  # that reading's updated_ns: it must be later than the incident's evidence
+        self.unit_failed=False
         failed=False  # the unit itself confirms a failed run: no receipt is needed to say so
         try:
             properties=None
@@ -244,8 +247,11 @@ class Observer:
                             if self.missed_invocation(worker):
                                 self.observation_kind='missed_invocation_after_stop'
                                 return 'observation_stale',source
+                            self.unit_failed=failed
                             return 'worker_stopped',source
-                elif active not in ('active','activating'): return 'worker_stopped',source
+                elif active not in ('active','activating'):
+                    self.unit_failed=failed
+                    return 'worker_stopped',source
             age=time.time()-source
             if worker.get('state')=='running' and age>self.config['stalled_seconds']: return 'worker_stalled',source
             if age>self.config['source_freshness_seconds']: return 'observation_stale',source
@@ -272,6 +278,7 @@ class Observer:
             # A run in progress is not evidence of recovery. A oneshot worker is judged when its run has
             # finished (unit no longer active: until the new run's first checkpoint the receipt may still
             # be the previous run's); a continuous worker when a phase has finished.
+            self.reading_ns=worker['updated_ns']
             if self.config.get('worker_mode','continuous')=='oneshot':
                 self.recovered=(not unit or properties['ActiveState'] not in ('active','activating')) and worker['state']!='running'
             else:
@@ -279,13 +286,32 @@ class Observer:
             return 'healthy',source
         except (OSError,ValueError,subprocess.TimeoutExpired):
             # The receipt cannot be read, but a failure the unit confirms is never hidden by that.
+            self.unit_failed=failed
             return ('worker_stopped' if failed else 'observation_unreadable'),source
+    def evidence_after(self,prior,confirm=False):
+        """The moment after which a receipt may close `prior`: its opening, or its last confirmation by
+        a unit failure, whichever is later (ns on this host's realtime clock, the clock DMK's
+        updated_ns uses). The opening is the incident's source_at (whole seconds: the second after it
+        counts). An older incident without one is opened, for this purpose, at this observer's first
+        tick that meets it. `confirm` records a unit failure now."""
+        path=self.state/'incident-evidence.json'
+        record=json.loads(path.read_text()) if path.exists() else {}
+        if record.get('incident_id')!=prior['incident_id'] or type(record.get('after_ns')) is not int: record={}
+        opened=(prior['source_at']+1)*1_000_000_000 if type(prior.get('source_at')) is int else None
+        if confirm or (opened is None and not record):
+            record=dict(incident_id=prior['incident_id'],after_ns=time.time_ns())
+            atomic(path,record)
+        return max(t for t in (opened,record.get('after_ns')) if t is not None)
     def observation_incident(self,code,source):
         # Persist recurrence identity separately; ticks do not create new alerts.
         path=self.state/'source-incident.json'
         prior=json.loads(path.read_text()) if path.exists() else None
-        if code=='healthy' and prior and prior['processing_state']=='open' and not getattr(self,'recovered',True):
-            self.project(prior); return prior['problem_code']  # a run in progress keeps it open
+        if prior and prior['processing_state']=='open':
+            after=self.evidence_after(prior)
+            if code=='healthy' and (not getattr(self,'recovered',True)
+                                    or (getattr(self,'reading_ns',None) or 0)<=after):
+                # Only a finished reading written after the incident's evidence closes it.
+                self.project(prior); return prior['problem_code']
         if code=='healthy':
             if prior and prior['processing_state']=='open':
                 prior.update(processing_state='resolved',updated_at=int(time.time()),summary='Safe worker observation restored.',severity='info')
@@ -305,6 +331,7 @@ class Observer:
             # only a complete healthy read closes it. A confirmed failure is not unreadable: it is said.
             self.project(prior); return
         if prior and prior['processing_state']=='open' and prior['problem_code']==code:
+            if code=='worker_stopped' and getattr(self,'unit_failed',False): self.evidence_after(prior,confirm=True)
             if prior['summary']!=summary:
                 prior.update(summary=summary,updated_at=int(time.time()))
                 atomic(path,prior)
@@ -316,6 +343,7 @@ class Observer:
         now=int(time.time())
         value=dict(incident_id='observation-'+uuid.uuid4().hex,operation_id=self.config['observer_id'],phase='observation',severity='error',problem_code=code,summary=summary,action=ACTIONS[code],source_at=now,updated_at=now,processing_state='open',work_preserved=True)
         atomic(path,value); self.project(value)
+        if code=='worker_stopped' and getattr(self,'unit_failed',False): self.evidence_after(value,confirm=True)
     def reconcile_budget(self, phase, expected_sha256, reason):
         """Operator correction of a diagnosed stale phase classification.
 
