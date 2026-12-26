@@ -59,8 +59,13 @@ freshness policy for the actual producer launcher.
 
 This release reads the memory kit from v4.0.0 on: the setting is `dmk_source`, the unit
 `dmk-memory-worker.service` and the receipt `dmk.worker-status/v1`. A kit before v4 needs the
-previous release. The setting is part of the observer's binding, so an existing observer does
-not take the new name in place: start one with a new state directory and keep the old one closed.
+previous release.
+
+The path in `dmk_source` is not part of the observer's binding, but the unit's name is, and the kit from
+v4 on gives other identifiers to the same incidents. So an existing observer does not take the new names
+in place: resolve what is open, start one with a new state directory, and keep the old one closed. Until then
+keep the old observer on its release, with every path that it has to the kit, also those of its probes, on
+a directory of that version and never on the selected one. It would tell each incident again under a new identifier otherwise.
 
 For `memory_runtime.py` supervised by DMK's finite service, select
 `worker_mode: "oneshot"`, `worker_unit: "dmk-memory-worker.service"` and
