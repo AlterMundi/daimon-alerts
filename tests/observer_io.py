@@ -1,4 +1,4 @@
-"""Safe HMK journal projection, explicit resolution and independent observer faults."""
+"""Safe DMK journal projection, explicit resolution and independent observer faults."""
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ sys.path.insert(0,str(ROOT/'scripts')); sys.path.insert(0,str(ROOT/'tests'))
 from http_contract import Contract
 from observer import Observer,adopt_capture
 
-HMK=Path(os.environ.get('ALERTS_TEST_HMK_SOURCE','/home/debian/Projects/hermes-memory-kit'))
+DMK=Path(os.environ.get('ALERTS_TEST_DMK_SOURCE','/home/debian/Projects/daimon-memory-kit'))
 
 class ObserverHTTP(unittest.TestCase):
     setUp=Contract.setUp
@@ -28,7 +28,7 @@ class ObserverHTTP(unittest.TestCase):
         token=self.directory/'cadence-token'
         token.write_text(self.tokens['producer']);token.chmod(0o600)
         cfg=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'cadence'),
-                 hmk_source=str(HMK),producer_id='fictional-hmk',observer_id='fictional-observer',
+                 dmk_source=str(DMK),producer_id='fictional-dmk',observer_id='fictional-observer',
                  receiving_scope='fictional-human',resource_ref='fictional-worker',
                  inbox=str(self.directory/'inbox.sqlite'),inbox_binding={'subject':'fictional'},
                  worker_state_dir=str(self.directory/'worker'),worker_unit='fixture.service',
@@ -59,7 +59,7 @@ class ObserverHTTP(unittest.TestCase):
         self.config['actors'][0]['grants'].append('observe');self.config['actors'][0]['producers'].append('fictional-observer')
         self.path.write_text(json.dumps(self.config));self.start()
         token=self.directory/'token';token.write_text(self.tokens['producer']);token.chmod(0o600)
-        sys.path.insert(0,str(HMK/'scripts'))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         from provider_status import Alerts
         from capture_supervisor import begin,finish,directory,atomic,resolve
@@ -67,8 +67,8 @@ class ObserverHTTP(unittest.TestCase):
         failed_path,failed=begin(capture,digest,1)
         failed.update(state='failed',reason='hook_timeout',source_ref='b'*64,event='Stop');finish(failed_path,failed)
         inbox=Inbox(self.directory/'inbox.sqlite',{'subject':'fictional'});Alerts(inbox)
-        worker=self.directory/'worker';worker.mkdir();(worker/'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='idle',phases={'capture':dict(state='idle')})))
-        cfg=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),hmk_source=str(HMK),producer_id='fictional-hmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(worker),source_freshness_seconds=60,stalled_seconds=1,capture_state_dir=str(capture),capture_binding_sha256=digest)
+        worker=self.directory/'worker';worker.mkdir();(worker/'worker-status.json').write_text(json.dumps(dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns(),state='idle',phases={'capture':dict(state='idle')})))
+        cfg=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),dmk_source=str(DMK),producer_id='fictional-dmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(worker),source_freshness_seconds=60,stalled_seconds=1,capture_state_dir=str(capture),capture_binding_sha256=digest)
         prior={k:v for k,v in cfg.items() if k not in ('capture_state_dir','capture_binding_sha256')}
         prior['state_dir']=str(self.directory/'prior-observer')
         old=Observer(prior)
@@ -113,11 +113,11 @@ class ObserverHTTP(unittest.TestCase):
         self.config['actors'][0]['producers'].append('fictional-observer')
         self.path.write_text(json.dumps(self.config)); self.start()
         token=self.directory/'producer-token'; token.write_text(self.tokens['producer']); token.chmod(0o600)
-        sys.path.insert(0,str(HMK/'scripts'))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         inbox=Inbox(self.directory/'capture.sqlite',{'subject':'fictional'})
         before=inbox.path.read_bytes()
-        config=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),hmk_source=str(HMK),producer_id='fictional-hmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(self.directory/'not-started'),source_freshness_seconds=10,stalled_seconds=1)
+        config=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),dmk_source=str(DMK),producer_id='fictional-dmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(self.directory/'not-started'),source_freshness_seconds=10,stalled_seconds=1)
         observer=Observer(config)
         try:
             result=observer.tick()
@@ -145,14 +145,14 @@ class ObserverHTTP(unittest.TestCase):
         self.path.write_text(json.dumps(self.config)); self.start()
         token=self.directory/'producer-token'; token.write_text(self.tokens['producer']); token.chmod(0o600)
         state=self.directory/'worker'; state.mkdir()
-        worker=state/'worker-status.json'; worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending',phases={'capture':dict(state='complete')})))
-        sys.path.insert(0,str(HMK/'scripts'))
+        worker=state/'worker-status.json'; worker.write_text(json.dumps(dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns(),state='pending',phases={'capture':dict(state='complete')})))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         from provider_status import Alerts,ProviderProblem
         inbox=Inbox(self.directory/'capture.sqlite',{'subject':'fictional'})
         inbox.observe('fictional-source',{},b'PRIVATE source must stay intact')
         alerts=Alerts(inbox); alerts.report('fictional-operation','index',ProviderProblem('fixture-provider','dispatch-1',{'code':'payment_required'}))
-        config=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),hmk_source=str(HMK),producer_id='fictional-hmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(state),source_freshness_seconds=10,stalled_seconds=1)
+        config=dict(base_url=self.base,token_file=str(token),state_dir=str(self.directory/'observer'),dmk_source=str(DMK),producer_id='fictional-dmk',observer_id='fictional-observer',receiving_scope='fictional-human',resource_ref='fictional-worker',inbox=str(inbox.path),inbox_binding={'subject':'fictional'},worker_state_dir=str(state),source_freshness_seconds=10,stalled_seconds=1)
         observer=Observer(config)
         first=observer.tick(); self.assertEqual(first['service_state'],'available')
         projection=self.call('GET','/v1/incidents')[1]['items'][0]['projection']
@@ -164,7 +164,7 @@ class ObserverHTTP(unittest.TestCase):
         alerts.resolve('fictional-operation'); observer.tick()
         self.assertEqual(self.call('GET','/v1/incidents')[1]['items'][0]['projection']['processing_state'],'resolved')
         self.assertEqual(len(self.pending()),2)
-        worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns()-3_000_000_000,state='running',phases={})))
+        worker.write_text(json.dumps(dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns()-3_000_000_000,state='running',phases={})))
         self.assertEqual(observer.tick()['source_state'],'worker_stalled')
         self.assertEqual(len(self.pending()),3)
         observer.tick(); self.assertEqual(len(self.pending()),3)
@@ -181,7 +181,7 @@ class FiniteSupervision(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             observer=Observer.__new__(Observer)
             observer.state=Path(directory)
-            observer.config=dict(worker_state_dir=directory,worker_unit='hmk-memory-worker.service',
+            observer.config=dict(worker_state_dir=directory,worker_unit='dmk-memory-worker.service',
                 worker_mode='oneshot',source_freshness_seconds=90000,stalled_seconds=1800,
                 worker_daily_utc='00:00',worker_cadence_grace_seconds=2400)
             def result(**changes):
@@ -198,7 +198,7 @@ class FiniteSupervision(unittest.TestCase):
             midnight=int(time.time())//86400*86400; now=midnight+3600
             path=Path(directory)/'worker-status.json'
             def write(start):
-                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},
+                path.write_text(json.dumps(dict(schema='dmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},
                     updated_ns=now*1_000_000_000,started_ns=start*1_000_000_000)))
             with patch('observer.subprocess.run',return_value=result()), patch('observer.time.time',return_value=now), patch('observer.time.time_ns',return_value=now*1_000_000_000):
                 write(midnight-3600)
@@ -209,7 +209,7 @@ class FiniteSupervision(unittest.TestCase):
             # During the grace window, yesterday's selected invocation suffices.
             write(midnight-3600)
             with patch('observer.subprocess.run',return_value=result()), patch('observer.time.time',return_value=midnight+1200), patch('observer.time.time_ns',return_value=(midnight+1200)*1_000_000_000):
-                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},updated_ns=(midnight+1200)*1_000_000_000,started_ns=(midnight-3600)*1_000_000_000)))
+                path.write_text(json.dumps(dict(schema='dmk.worker-status/v1',state='idle',phases={'capture':dict(state='idle')},updated_ns=(midnight+1200)*1_000_000_000,started_ns=(midnight-3600)*1_000_000_000)))
                 self.assertEqual(observer.source_state()[0],'healthy')
 
     def test_completed_pending_failed_and_overdue(self):
@@ -217,11 +217,11 @@ class FiniteSupervision(unittest.TestCase):
             worker=Path(directory)/'worker-status.json'
             observer=Observer.__new__(Observer)
             observer.state=Path(directory)
-            observer.config=dict(worker_state_dir=directory,worker_unit='hmk-memory-worker.service',
+            observer.config=dict(worker_state_dir=directory,worker_unit='dmk-memory-worker.service',
                                  worker_mode='oneshot',worker_systemd_scope='system',
                                  source_freshness_seconds=60,stalled_seconds=10)
             def write(state='idle',age=0):
-                worker.write_text(json.dumps(dict(schema='hmk.worker-status/v1',phases={'capture':dict(state='complete')},
+                worker.write_text(json.dumps(dict(schema='dmk.worker-status/v1',phases={'capture':dict(state='complete')},
                     updated_ns=time.time_ns()-age*1_000_000_000,state=state)))
             def observed(**changes):
                 values=dict(LoadState='loaded',Type='oneshot',ActiveState='inactive',
@@ -271,7 +271,7 @@ class RetainedPhaseSupervision(unittest.TestCase):
             observer.config=dict(worker_state_dir=directory,source_freshness_seconds=60,stalled_seconds=60)
             worker=observer.state/'worker-status.json'
             def write(reason):
-                atomic(worker,dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending',
+                atomic(worker,dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns(),state='pending',
                     phases={'capture':dict(state='pending',reason_code=reason)}))
                 return hashlib.sha256(worker.read_bytes()).hexdigest()
             atomic(observer.state/'blocked-phases.json',['capture'])
@@ -308,7 +308,7 @@ class RetainedPhaseSupervision(unittest.TestCase):
             observer.config=dict(worker_state_dir=directory,source_freshness_seconds=60,stalled_seconds=60)
             path=Path(directory)/'worker-status.json'
             def write(state, phases):
-                path.write_text(json.dumps(dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state=state,phases=phases)))
+                path.write_text(json.dumps(dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns(),state=state,phases=phases)))
             write('pending', {'capture':dict(state='complete'), 'index':dict(state='complete')})
             self.assertEqual(observer.source_state()[0], 'healthy')
             write('pending', {'capture':dict(state='pending',reason_code='navigation_budget_exhausted'), 'index':dict(state='pending',reason_code='waiting_for_capture')})
@@ -341,7 +341,7 @@ class WorkerResult(unittest.TestCase):
     # 04:10:00Z. The incident it withdraws was opened at 02:18:08Z (source_at), on the earlier run.
     STARTED=1797998771; UPDATED=1797998782; NOW=1797999000
     clock=NOW
-    # `systemctl --user show hmk-memory-worker.service` as printed that day.
+    # `systemctl --user show dmk-memory-worker.service` as printed that day.
     SERVICE=dict(Type='oneshot',SuccessExitStatus='',Result='success',ExecMainCode='1',ExecMainStatus='2',
                  LoadState='loaded',ActiveState='inactive')
     FAILED=dict(SERVICE,Result='exit-code',ExecMainStatus='1',ActiveState='failed')
@@ -349,7 +349,7 @@ class WorkerResult(unittest.TestCase):
         'bus_unreachable':lambda command:subprocess.CompletedProcess(command,1,'','Failed to connect to bus: No medium found'),
         'incomplete_reply':lambda command:subprocess.CompletedProcess(command,0,'LoadState=loaded\nType=oneshot\nActiveState=inactive\n',''),
         'timeout':lambda command:(_ for _ in ()).throw(subprocess.TimeoutExpired(command,2))}
-    STOPPED=dict(incident_id='observation-90cf1458bb1341029ec8aac651460eca',operation_id='hmk-observer',
+    STOPPED=dict(incident_id='observation-90cf1458bb1341029ec8aac651460eca',operation_id='dmk-observer',
         phase='observation',severity='error',problem_code='worker_stopped',
         summary='Worker observation requires attention: worker stopped.',
         action='Inspect the worker service and retained pending work; recovery is explicit.',
@@ -357,8 +357,8 @@ class WorkerResult(unittest.TestCase):
     def observer(self,directory):
         observer=Observer.__new__(Observer)
         observer.state=Path(directory)
-        observer.config=dict(observer_id='hmk-observer',worker_state_dir=directory,
-            worker_unit='hmk-memory-worker.service',worker_mode='oneshot',worker_systemd_scope='user',
+        observer.config=dict(observer_id='dmk-observer',worker_state_dir=directory,
+            worker_unit='dmk-memory-worker.service',worker_mode='oneshot',worker_systemd_scope='user',
             source_freshness_seconds=90000,stalled_seconds=1800,worker_daily_utc='11:00',
             worker_cadence_grace_seconds=2400)
         self.clock=self.NOW  # each observation is a minute after the previous one
@@ -367,7 +367,7 @@ class WorkerResult(unittest.TestCase):
         observer.project=lambda fields:self.published.append(json.loads(json.dumps(fields))) or 1
         return observer
     def receipt(self,observer,readable=True):
-        Path(observer.state,'worker-status.json').write_text(json.dumps(dict(schema='hmk.worker-status/v1',
+        Path(observer.state,'worker-status.json').write_text(json.dumps(dict(schema='dmk.worker-status/v1',
             state='pending',started_ns=self.STARTED*1_000_000_000,updated_ns=(self.clock-1)*1_000_000_000,
             phases={'capture':dict(state='complete'),'index':dict(state='complete'),
                     'organization':dict(state='idle',reason_code='accounts_current')})) if readable else '{not json')
@@ -478,7 +478,7 @@ class WorkerResult(unittest.TestCase):
                         if after: self.assertEqual(self.published[-1],after)
     def test_a_receipt_of_the_wrong_shape_is_unreadable_and_never_hides_a_confirmed_failure(self):
         from observer import atomic
-        good=json.loads(json.dumps(dict(schema='hmk.worker-status/v1',state='pending',
+        good=json.loads(json.dumps(dict(schema='dmk.worker-status/v1',state='pending',
             started_ns=self.STARTED*1_000_000_000,updated_ns=self.UPDATED*1_000_000_000,phases={})))
         shapes=dict(null=None,list=[good],string='worker',phases_list=dict(good,phases=[]),
                     phase_not_object=dict(good,phases={'capture':'complete'}),
@@ -519,7 +519,7 @@ class WorkerResult(unittest.TestCase):
         return tick,calls
     def valid(self,**changes):
         """A receipt that reads healthy with a recovered unit: each test changes one thing."""
-        value=dict(schema='hmk.worker-status/v1',state='idle',started_ns=self.STARTED*1_000_000_000,
+        value=dict(schema='dmk.worker-status/v1',state='idle',started_ns=self.STARTED*1_000_000_000,
                    updated_ns=(self.clock-1)*1_000_000_000,
                    phases={'capture':dict(state='idle'),'organization':dict(state='idle',reason_code='accounts_current'),
                            'index':dict(state='complete')})
@@ -702,7 +702,7 @@ class WorkerResult(unittest.TestCase):
             code=self.observe(observer,self.FAILED,now=self.NOW+86400+8*3600+40*60)
             self.assertEqual((code,observer.observation_kind),('observation_stale','missed_invocation_after_stop'))
             summary=self.incident(observer)['summary']
-            self.assertIn('No HMK worker run started at the expected daily time',summary)
+            self.assertIn('No DMK worker run started at the expected daily time',summary)
             self.assertIn('the last run stopped without finishing',summary)
 
 if __name__=='__main__': unittest.main(defaultTest=['FiniteSupervision','ObserverHTTP','RetainedPhaseSupervision','WorkerResult'],verbosity=2)

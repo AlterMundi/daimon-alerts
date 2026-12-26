@@ -1,16 +1,16 @@
-# HMK receiving integration
+# DMK receiving integration
 
 Daimon Alerts owns final safe worker observation and backend qualification.
-HMK owns capture admission, the selected worker profile, model dispatch, journals
+DMK owns capture admission, the selected worker profile, model dispatch, journals
 and explicit recovery. Telecodex owns Telegram and Sessions. This handoff replaces
 the earlier assumption that observing a finite worker requires an always-active
 daemon. It does not activate source capture or paid processing.
 
-## What the HMK session supplies
+## What the DMK session supplies
 
 Use the existing `memory_runtime.py`, `memory_supervision.py` and
 `provider_status.safe_projection` interfaces. Supply the receiving operator with
-private references to the selected worker profile and its installed HMK release,
+private references to the selected worker profile and its installed DMK release,
 the capture inbox and complete immutable binding, worker state directory, service
 unit and manager (`user` or `system`), and authorized cadence/runtime/grace policy.
 Identify whether this profile is prepared or actually activated. State its
@@ -18,9 +18,9 @@ selected source boundary; do not infer permission to ingest other conversations.
 No source text, credential value or raw provider exception belongs in a handoff.
 
 The canonical memory database is not an Alerts source. Alerts reads only the bound
-capture journal's safe projection and `hmk.worker-status/v1`. No HMK HTTP server,
+capture journal's safe projection and `dmk.worker-status/v1`. No DMK HTTP server,
 notice transport, processing queue or alternate recovery command is needed.
-Do not pass service acceptance to HMK's notice sender as Telegram delivery.
+Do not pass service acceptance to DMK's notice sender as Telegram delivery.
 
 ## What Alerts configures
 
@@ -30,7 +30,7 @@ producer/observer IDs and receiving scope. Browser and receiving adapter grants
 remain separate. Preserve the existing service and receiver credentials.
 
 The observer configuration documented in `operations.md` uses the supplied
-`inbox`, complete `inbox_binding`, `worker_state_dir`, and pinned `hmk_source`.
+`inbox`, complete `inbox_binding`, `worker_state_dir`, and pinned `dmk_source`.
 Select `worker_mode: "oneshot"`, the actual `worker_unit`, and
 `worker_systemd_scope`. Select a fresh private `state_dir` for a new production
 binding; do not repurpose the fictional qualification observer's revision store.
@@ -42,7 +42,7 @@ For the authorized midnight UTC schedule, select `worker_daily_utc: "00:00"`
 and an explicit runtime/grace allowance. The observer compares invocation start,
 not merely receipt update time, against the expected day. Before the first worker
 receipt it reports unobserved/not-started through the existing nonhealthy v1
-projection, even when HMK has not created the operational outbox. It never
+projection, even when DMK has not created the operational outbox. It never
 initializes that source state. A failed launcher before its first receipt remains
 an actionable worker failure.
 
@@ -52,7 +52,7 @@ counted as a failure with pending state preserves the processing incident while
 observation remains available.
 Launch failure, signal death, stalled running receipts, overdue/unreadable state
 and observer/service outage remain explicit. Systemd may discard successful
-oneshot metadata; the fresh HMK receipt is still required. A timer alone proves
+oneshot metadata; the fresh DMK receipt is still required. A timer alone proves
 neither processing nor observation health.
 
 ## Complete-path qualification
@@ -63,11 +63,11 @@ as controlled; prior mocked-provider fixtures are not live-worker acceptance.
 Never spend money or retry an unknown paid dispatch just to fabricate a failure.
 
 1. Record selected source/release, stable operation ID and pending work before
-   the failure. Confirm HMK retains the batch and safe provider incident.
+   the failure. Confirm DMK retains the batch and safe provider incident.
 2. Observe durable Alerts acceptance and the same incident across repeat ticks
    and process restart. Record independent Telegram acceptance through Telecodex
    and Sessions state. Reading and acknowledgment require their own evidence.
-3. Inspect the exact retained failed/uncertain request. Use HMK's existing explicit
+3. Inspect the exact retained failed/uncertain request. Use DMK's existing explicit
    `memory_runtime.py retry --profile ... --request ... --reason ...` where
    required; it authorizes only that retained attempt and makes no network call.
    Invoke the selected finite worker explicitly after access is restored.

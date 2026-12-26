@@ -35,7 +35,7 @@ class Contract(unittest.TestCase):
         self.path=self.directory/'config.json'; self.path.write_text(json.dumps(config)); self.path.chmod(0o600)
         self.start()
         self.projection=json.loads((ROOT/'fixtures/open.json').read_text()); self.projection.update(source_at=int(time.time()),updated_at=int(time.time()))
-        self.incident='/v1/incidents/fictional-hmk/credit-failure-001'
+        self.incident='/v1/incidents/fictional-dmk/credit-failure-001'
     def start(self):
         self.process=subprocess.Popen([str(ROOT/'target/debug/daimon-alerts'),'serve',str(self.path)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         # Readiness is not a disk/CPU benchmark. Keep one bounded wait for the
@@ -129,7 +129,7 @@ class Contract(unittest.TestCase):
     def test_pagination_capacity_backup_and_freshness(self):
         for index in range(3):
             value=dict(self.projection,incident_id=f'incident-{index}')
-            self.assertEqual(self.call('PUT',f'/v1/incidents/fictional-hmk/incident-{index}',value,actor='producer')[0],201)
+            self.assertEqual(self.call('PUT',f'/v1/incidents/fictional-dmk/incident-{index}',value,actor='producer')[0],201)
         page=self.call('GET','/v1/incidents?limit=2')[1]; self.assertEqual(len(page['items']),2)
         second=self.call('GET','/v1/incidents?limit=2&cursor='+page['next_cursor'])[1]; self.assertEqual(len(second['items']),1); self.assertIsNone(second['next_cursor'])
         backup=self.directory/'backup.sqlite'

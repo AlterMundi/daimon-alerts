@@ -16,14 +16,14 @@ from uuid import uuid4
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 from capture_supervisor import safe_projection,resolve
-HMK=Path(os.environ.get('ALERTS_TEST_HMK_SOURCE',ROOT.parent/'hermes-memory-kit'))
+DMK=Path(os.environ.get('ALERTS_TEST_DMK_SOURCE',ROOT.parent/'daimon-memory-kit'))
 
 class CaptureSupervision(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='alerts-capture-');self.root=Path(self.temp.name)
         self.source=self.root/'source';self.source.mkdir();self.transcript=self.source/'fixture.jsonl'
         self.inbox=self.root/'inbox.sqlite';self.state=self.root/'supervision'
-        self.binding=dict(schema='hmk.codex-hook-binding/v2',subject='fictional',source_instance='fictional',
+        self.binding=dict(schema='dmk.codex-hook-binding/v2',subject='fictional',source_instance='fictional',
             source_root=str(self.source),allowed_cwds=[str(self.root)],inbox=str(self.inbox),max_source_bytes=65536,
             sessions_started_at_or_after='2020-01-01T00:00:00+00:00')
         self.path=self.root/'binding.json';self.path.write_text(json.dumps(self.binding));self.digest=hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -31,7 +31,7 @@ class CaptureSupervision(unittest.TestCase):
     def tearDown(self):self.temp.cleanup()
     def command(self,source=None,timeout=1.5):
         return [sys.executable,'-B',str(ROOT/'scripts/capture_supervisor.py'),'--binding',str(self.path),'--binding-sha256',self.digest,
-                '--handler-source',str(source or HMK),'--state-dir',str(self.state),'--timeout-seconds',str(timeout)]
+                '--handler-source',str(source or DMK),'--state-dir',str(self.state),'--timeout-seconds',str(timeout)]
     def invoke(self,source=None,timeout=1.5):
         result=subprocess.run(self.command(source,timeout),input=json.dumps(self.payload),capture_output=True,text=True,check=True)
         return json.loads(result.stdout)
@@ -117,7 +117,7 @@ class CaptureSupervision(unittest.TestCase):
         repeat=subprocess.run(command,input=json.dumps(self.payload),capture_output=True,text=True,check=True)
         self.assertEqual(repeat.stdout,receipt.stdout)
         self.assertEqual(next(a for a in self.attempts() if a['attempt_id']==target),selected)
-        sys.path.insert(0,str(HMK/'scripts'))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         inbox=Inbox(self.inbox,self.binding)
         with inbox.connect() as con:
@@ -125,7 +125,7 @@ class CaptureSupervision(unittest.TestCase):
         self.assertEqual(inbox.restore(revision),original_bytes)
 
     def test_forward_scope_gap_stays_open_once_as_new_turns_are_captured(self):
-        sys.path.insert(0,str(HMK/'scripts'))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         from forward_capture import activate
 
@@ -221,7 +221,7 @@ class CaptureSupervision(unittest.TestCase):
         self.assertEqual(self.invoke(timeout=1.5),{})
         self.assertLess(time.monotonic()-started,2.9)
         self.assertEqual(self.attempts()[0]['state'],'complete')
-        sys.path.insert(0,str(HMK/'scripts'))
+        sys.path.insert(0,str(DMK/'scripts'))
         from capture_inbox import Inbox
         inbox=Inbox(self.inbox,self.binding)
         with inbox.connect() as con:

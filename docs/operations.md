@@ -2,8 +2,8 @@
 
 Build `cargo build --release --locked`; retain the exact source commit, executable
 SHA256 and Cargo.lock. Select local loopback capacity and operator scope from the
-receiving capability map. The core runtime has no Python dependency. HMK projection
-observation uses Python's standard library and the existing HMK classifier/API;
+receiving capability map. The core runtime has no Python dependency. DMK projection
+observation uses Python's standard library and the existing DMK classifier/API;
 Sessions already uses Python. These adapters avoid reimplementing maintained
 producer/authentication contracts in another language.
 
@@ -35,14 +35,14 @@ examples with resource limits. Install/enable only within the authorized receivi
 operation. No global Stop is needed for this independent service. Preserve the
 existing Telegram consumer, its SQLite store, native goals and conversations.
 
-Observer JSON selects `base_url`, `token_file`, `state_dir`, `hmk_source`, bound
+Observer JSON selects `base_url`, `token_file`, `state_dir`, `dmk_source`, bound
 `inbox`, `inbox_binding`, `worker_state_dir`, `producer_id`, `observer_id`,
 `receiving_scope`, `resource_ref`, `source_freshness_seconds`, `stalled_seconds`
 and optional `worker_unit`, `interval_seconds`. Grant the observer `publish`,
 `observe`, `status` and its exact producer/observer/scope associations. Pin the
-HMK source containing `provider_status.safe_projection`. Observation never calls
-processing, resolves an HMK incident, changes providers or records Telegram
-acceptance in the HMK journal. The read-only Inbox facade refuses missing files
+DMK source containing `provider_status.safe_projection`. Observation never calls
+processing, resolves an DMK incident, changes providers or records Telegram
+acceptance in the DMK journal. The read-only Inbox facade refuses missing files
 and mismatched bindings. HTTP revisions are persisted in the exporter journal
 before ingress; restart/lost acceptance safely republishes the same content.
 
@@ -57,8 +57,13 @@ worker unit to detect absence; without one, only source age/stall is observed.
 Finite worker completion is not a failed daemon: choose the unit semantics and
 freshness policy for the actual producer launcher.
 
-For `memory_runtime.py` supervised by HMK's finite service, select
-`worker_mode: "oneshot"`, `worker_unit: "hmk-memory-worker.service"` and
+This release reads the memory kit from v4.0.0 on: the setting is `dmk_source`, the unit
+`dmk-memory-worker.service` and the receipt `dmk.worker-status/v1`. A kit before v4 needs the
+previous release. The setting is part of the observer's binding, so an existing observer does
+not take the new name in place: start one with a new state directory and keep the old one closed.
+
+For `memory_runtime.py` supervised by DMK's finite service, select
+`worker_mode: "oneshot"`, `worker_unit: "dmk-memory-worker.service"` and
 `worker_systemd_scope: "user"` (or `"system"` for a system manager). The observer
 checks LoadState, Type, ActiveState, Result, ExecMainCode and ExecMainStatus.
 A finished run that systemd counted as success (`Result=success`) with an
@@ -67,7 +72,7 @@ idle/pending receipt is observable whatever its exit status: a unit whose
 `ExecMainStatus=2`. Exit 2 that systemd counts as a failure (`Result=exit-code`)
 with a pending receipt also preserves pending work and is observable.
 Its provider incident remains open. Systemd may discard successful invocation
-metadata after a unit becomes inactive; a fresh idle/pending HMK receipt is then
+metadata after a unit becomes inactive; a fresh idle/pending DMK receipt is then
 required, and no invocation is inferred from the unit alone. Exit 1, signal death
 or an inactive unit with a running receipt requires attention. Missing/mismatched
 supervision is unreadable, and so is a failed, incomplete or timed-out
@@ -113,7 +118,7 @@ The observer never starts the worker or retries a request.
 
 An absent first worker receipt is explicitly unobserved, including a valid bound
 journal whose operational outbox has not yet been initialized. The observer never
-creates either HMK artifact. The existing v1 observation-unreadable projection
+creates either DMK artifact. The existing v1 observation-unreadable projection
 has a specific not-started/unobserved summary, nullable source time, and private
 observer status `observation_kind: "unobserved"`. A failed loaded service before
 the first receipt reports worker_stopped with a launch-failure summary instead.
@@ -130,7 +135,7 @@ does not read the timer, so a stopped timer shows up at the first expected run
 that does not happen, at most a day plus `worker_cadence_grace_seconds` later.
 Capture resumes from its cursor, so the delay loses nothing.
 These cadence fields join the immutable observer binding. This selects observation
-policy only; it installs no HMK timer and initiates no recovery or paid request.
+policy only; it installs no DMK timer and initiates no recovery or paid request.
 
 ## Retire a completed observation fixture
 
@@ -150,9 +155,9 @@ If no active observers remain, status is `unobserved`, not certified healthy.
 This additive v1 route needs no database-format migration. Older cores refuse it;
 retain their accepted state and install the qualified compatible successor first.
 
-## Capture before the HMK journal
+## Capture before the DMK journal
 
-`scripts/capture_supervisor.py` wraps the existing selected HMK capture API. Use
+`scripts/capture_supervisor.py` wraps the existing selected DMK capture API. Use
 it only for already-authorized hook events and source binding, preserving their
 admission boundary. It reads the small native event envelope with a bounded input wait and writes
 the selected source hash and event in the first private durable intent before

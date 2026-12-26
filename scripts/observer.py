@@ -1,4 +1,4 @@
-"""Deterministic safe projection observer. Never invokes HMK processing or delivery."""
+"""Deterministic safe projection observer. Never invokes DMK processing or delivery."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -46,7 +46,7 @@ def read_receipt(raw,config,now_ns):
         if len(raw)>RECEIPT_MAX_BYTES: return None
         worker=json.loads(raw)
     except (ValueError,RecursionError): return None
-    if (not isinstance(worker,dict) or worker.get('schema')!='hmk.worker-status/v1'
+    if (not isinstance(worker,dict) or worker.get('schema')!='dmk.worker-status/v1'
             or not integer(worker.get('updated_ns')) or not member(worker.get('state'),RECEIPT_STATES)):
         return None
     started=worker.get('started_ns')
@@ -144,9 +144,9 @@ class Observer:
         prior=self.db.execute('SELECT value FROM binding').fetchone()
         if prior and prior[0]!=binding: raise ValueError('observer binding changed; explicit reconciliation required')
         with self.db: self.db.execute('INSERT OR IGNORE INTO binding VALUES(?)',(binding,))
-        sys.path.insert(0,str(Path(config['hmk_source'])/'scripts'))
+        sys.path.insert(0,str(Path(config['dmk_source'])/'scripts'))
         self.provider=importlib.import_module('provider_status')
-        if not hasattr(self.provider,'safe_projection'): raise ValueError('qualified safe HMK projection required')
+        if not hasattr(self.provider,'safe_projection'): raise ValueError('qualified safe DMK projection required')
         self.inbox=ReadOnlyInbox(config['inbox'],config['inbox_binding'])
     def change_worker_cadence(self, successor):
         """Change only the expected daily start time under the existing observer lock."""
@@ -230,7 +230,7 @@ class Observer:
                         # means systemd counted its exit as success (SuccessExitStatus may
                         # include 2, the worker's "work remains"), whatever the status.
                         # Successful inactive units may be garbage-collected and reloaded
-                        # with code 0: the fresh HMK receipt is required.
+                        # with code 0: the fresh DMK receipt is required.
                         # Exit 2 without that declaration preserves pending work, not a lost worker.
                         success=(properties.get('Result')=='success' and
                                  properties.get('ExecMainCode') in ('0','1'))
@@ -304,12 +304,12 @@ class Observer:
             elif prior: self.project(prior)
             return
         detail=getattr(self,'observation_kind',None)
-        summary={'unobserved':'HMK worker not started or unobserved: no first worker receipt.',
-                 'launch_failure':'HMK worker launch failed before publishing a receipt.',
-                 'capture_unreadable':'HMK capture supervision cannot be read; source coverage is unconfirmed.',
+        summary={'unobserved':'DMK worker not started or unobserved: no first worker receipt.',
+                 'launch_failure':'DMK worker launch failed before publishing a receipt.',
+                 'capture_unreadable':'DMK capture supervision cannot be read; source coverage is unconfirmed.',
                  'phase_pending':'Memory processing is blocked on retained phase work; inspect and explicitly recover the producer.',
-                 'missed_invocation':'No HMK worker run started at the expected daily time.',
-                 'missed_invocation_after_stop':'No HMK worker run started at the expected daily time, and the last run stopped without finishing.'}.get(detail,
+                 'missed_invocation':'No DMK worker run started at the expected daily time.',
+                 'missed_invocation_after_stop':'No DMK worker run started at the expected daily time, and the last run stopped without finishing.'}.get(detail,
                  'Worker observation requires attention: '+code.replace('_',' ')+'.')
         if code=='observation_unreadable' and prior and prior['processing_state']=='open':
             # A read with a part missing (any way of failing) neither closes nor changes what is open;
@@ -456,7 +456,7 @@ class Observer:
         code,source=self.source_state(); accepted=0; service='available'
         try:
             cursor=0
-            # HMK initializes its own outbox at first invocation. A bound
+            # DMK initializes its own outbox at first invocation. A bound
             # journal without that table is expected before its first receipt.
             with self.inbox.connect() as con:
                 outbox=bool(con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operational_alerts'").fetchone())
