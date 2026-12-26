@@ -59,12 +59,12 @@ class Probes(unittest.TestCase):
             profile.write_text(json.dumps(dict(state_dir=directory, sleep_triage={})))
             for extra, selected_phases, expected in cases:
                 with self.subTest(expected=expected):
-                    receipt = dict(schema='hmk.worker-status/v1', updated_ns=time.time_ns(),
+                    receipt = dict(schema='dmk.worker-status/v1', updated_ns=time.time_ns(),
                                    state='idle', backup=dict(state='current'),
                                    phases=selected_phases, **extra)
                     (state/'worker-status.json').write_text(json.dumps(receipt))
                     commands = [
-                        Mock(stdout='LoadState=loaded\nActiveState=active\nTriggers=hmk-memory-worker.service\n'),
+                        Mock(stdout='LoadState=loaded\nActiveState=active\nTriggers=dmk-memory-worker.service\n'),
                         Mock(stdout=f'LoadState=loaded\nExecStart={{ argv[]=/program --profile {profile} ; }}\n'),
                     ]
                     output = StringIO()
@@ -114,7 +114,7 @@ class Probes(unittest.TestCase):
                     profile.write_text(json.dumps(selection))
                     (state/'receiving.json').write_text(json.dumps(receipt))
                     (state/'worker-status.json').write_text(json.dumps(dict(
-                        schema='hmk.worker-status/v1', owner='paired-sleep',
+                        schema='dmk.worker-status/v1', owner='paired-sleep',
                         updated_ns=stamp*10**9, sleep_triage=triage)))
                     timed = 'active' if active else 'inactive'
                     commands = [
@@ -196,7 +196,7 @@ class Probes(unittest.TestCase):
                 (state/'receiving.json').write_text(json.dumps(dict(
                     state='caught_up', capture_complete=True, triage=triage)))
                 (state/'worker-status.json').write_text(json.dumps(dict(
-                    schema='hmk.worker-status/v1', owner='paired-sleep',
+                    schema='dmk.worker-status/v1', owner='paired-sleep',
                     updated_ns=now*10**9, sleep_triage=triage)))
                 commands = [
                     Mock(stdout='LoadState=not-found\nActiveState=inactive\n'),
@@ -236,7 +236,7 @@ class Probes(unittest.TestCase):
                 (state/'receiving.json').write_text(json.dumps(dict(
                     state='blocked', reason_code=reason, alert_id='fictional-alert')))
                 (state/'worker-status.json').write_text(json.dumps(dict(
-                    schema='hmk.worker-status/v1', owner='paired-sleep', updated_ns=now*10**9)))
+                    schema='dmk.worker-status/v1', owner='paired-sleep', updated_ns=now*10**9)))
                 commands = [
                     Mock(stdout='LoadState=not-found\nActiveState=inactive\n'),
                     Mock(stdout='LoadState=loaded\nActiveState=active\n'
@@ -275,14 +275,14 @@ class Probes(unittest.TestCase):
             ]
             for last, start, source, classified, expected in cases:
                 with self.subTest(last=last, source=source, classified=classified):
-                    status = dict(schema='hmk.worker-status/v1', updated_ns=now*10**9,
+                    status = dict(schema='dmk.worker-status/v1', updated_ns=now*10**9,
                                   state='idle', backup=dict(state='current'), phases=phases,
                                   sleep_triage=dict(state='caught_up', source=source, capture_complete=True,
                                                     classified_pages=classified))
                     (local/'worker-status.json').write_text(json.dumps(status))
                     commands = [
                         Mock(stdout='LoadState=loaded\nActiveState=active\n'
-                                    f'Triggers=hmk-memory-worker.service\nLastTriggerUSec={last}\n'),
+                                    f'Triggers=dmk-memory-worker.service\nLastTriggerUSec={last}\n'),
                         Mock(stdout='LoadState=loaded\nActiveState=inactive\n'
                                     f'ExecMainStartTimestamp={start}\nExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
                     ]

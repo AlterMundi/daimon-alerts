@@ -16,7 +16,7 @@ def configuration(directory):
     credentials = {name:secrets.token_urlsafe(32) for name in ('producer','receiver','denied')}
     actors=[]
     for name,token in credentials.items():
-        actors.append(dict(actor_id='fictional-'+name,token_sha256=hashlib.sha256(token.encode()).hexdigest(),producers=['fictional-hmk'] if name=='producer' else [],scopes=['fictional-human'] if name!='denied' else ['other-human'],adapters=['fictional-telegram'] if name=='receiver' else [],grants=['status','publish','read'] if name=='producer' else ['status','read','acknowledge','deliver']))
+        actors.append(dict(actor_id='fictional-'+name,token_sha256=hashlib.sha256(token.encode()).hexdigest(),producers=['fictional-dmk'] if name=='producer' else [],scopes=['fictional-human'] if name!='denied' else ['other-human'],adapters=['fictional-telegram'] if name=='receiver' else [],grants=['status','publish','read'] if name=='producer' else ['status','read','acknowledge','deliver']))
     config=dict(database=str(directory/'state.sqlite'),listen='127.0.0.1:8791',freshness_seconds=120,max_incidents=1000,retention_seconds=604800,actors=actors,routes=[dict(receiving_scope='fictional-human',adapter_id='fictional-telegram')])
     path=directory/'config.json'; path.write_text(json.dumps(config)); path.chmod(0o600)
     env=directory/'client.env'; env.write_text('\n'.join(f'export ALERTS_{k.upper()}_TOKEN={v}' for k,v in credentials.items())+'\n'); env.chmod(0o600)
@@ -36,7 +36,7 @@ def main():
         try:
             for _ in range(100):
                 try:
-                    request=urllib.request.Request(f'http://127.0.0.1:{args.port}/v1/incidents/fictional-hmk/credit-failure-001',data=json.dumps(projection).encode(),method='PUT',headers={'Authorization':'Bearer '+credentials['producer'],'Content-Type':'application/json'})
+                    request=urllib.request.Request(f'http://127.0.0.1:{args.port}/v1/incidents/fictional-dmk/credit-failure-001',data=json.dumps(projection).encode(),method='PUT',headers={'Authorization':'Bearer '+credentials['producer'],'Content-Type':'application/json'})
                     urllib.request.urlopen(request,timeout=2).close(); break
                 except OSError: time.sleep(.05)
             else: raise RuntimeError('fixture server did not start')

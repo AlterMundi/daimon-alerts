@@ -1,4 +1,4 @@
-"""Bounded synchronous HMK capture supervision, independent of its source inbox.
+"""Bounded synchronous DMK capture supervision, independent of its source inbox.
 
 Persist intent before invoking the existing capture API. Never stores source,
 payloads, paths, exception text or credentials in an attempt projection.
@@ -20,7 +20,7 @@ import tempfile
 import time
 import uuid
 
-SCHEMA='hmk.capture-attempt/v1'
+SCHEMA='dmk.capture-attempt/v1'
 EVENTS={'Stop','SessionEnd','SessionStart','UserPromptSubmit','PostToolUse','PreCompact','PostCompact','Interrupt'}
 EXCLUSIONS={'unselected_session','unselected_working_directory','unselected_session_working_directory','session_precedes_selected_boundary'}
 REASONS={'hook_timeout','input_timeout','hook_uncertain','handler_failed','receipt_unavailable','invalid_payload','binding_unreadable','binding_changed',
@@ -157,7 +157,7 @@ def initialize(root,binding_hash):
         else:atomic(owner,expected)
 
 def child(args):
-    # Import only the existing selected HMK handler, not memory/models or a daemon.
+    # Import only the existing selected DMK handler, not memory/models or a daemon.
     sys.path.insert(0,str(Path(args.handler_source)/'scripts'))
     from codex_hook_capture import capture
     raw=Path(args.binding).read_bytes()
@@ -175,7 +175,7 @@ def child(args):
         safe['exclusion_reason']=receipt['reason']
     atomic(Path(args.child_receipt),safe)
     print(json.dumps({} if safe['capture_complete'] or safe['skipped'] else
-        {'systemMessage':'HMK source capture deferred: '+safe['reason']}))
+        {'systemMessage':'DMK source capture deferred: '+safe['reason']}))
 
 def input_bytes(fd,timeout):
     """Bounded native input, including a producer that never closes its pipe."""
@@ -284,9 +284,9 @@ def finish_scope_gap(path,attempt,output):
 
 def finish(path,attempt,output=None):
     attempt['updated_ns']=time.time_ns();atomic(path,attempt)
-    if output is None:output={'systemMessage':'HMK source capture not confirmed: '+attempt['reason']}
+    if output is None:output={'systemMessage':'DMK source capture not confirmed: '+attempt['reason']}
     if 'recovery_for' in attempt:
-        if not output:output={'systemMessage':'HMK recovery did not preserve the selected source.'}
+        if not output:output={'systemMessage':'DMK recovery did not preserve the selected source.'}
         print(json.dumps(output))
         return 1
     print(json.dumps(output));return 0
@@ -451,7 +451,7 @@ def main():
             print(json.dumps({'capture_gap_resolved':True,'source_excluded':bool(args.exclude_attempt),'processing_invoked':False}));return 0
         return invoke(args)
     except Exception:
-        print(json.dumps({'systemMessage':'HMK capture supervision unavailable; source preservation is unconfirmed.'}))
+        print(json.dumps({'systemMessage':'DMK capture supervision unavailable; source preservation is unconfirmed.'}))
         return 1 if args.archive_accepted or args.recover_attempt or args.dismiss_unknown_attempt or args.child or args.initialize or args.project or args.resolve_attempt or args.exclude_attempt or args.recovery_attempt else 0
 
 if __name__=='__main__':raise SystemExit(main())

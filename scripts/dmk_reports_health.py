@@ -149,7 +149,7 @@ def main():
     if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid()
             or directory_stat.st_mode & 0o077):
         raise SystemExit("Owner-private projection directory required")
-    result = project(read_receipt(args.worker, "hmk.worker-status/v1"), read_receipt(args.incident),
+    result = project(read_receipt(args.worker, "dmk.worker-status/v1"), read_receipt(args.incident),
                      read_receipt(args.learning), read_receipt(args.peer),
                      supervisor_state(args.supervisor), int(time.time()), args.freshness_seconds,
                      read_receipt(args.embedding) if args.embedding else None)
