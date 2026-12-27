@@ -134,7 +134,7 @@ DMK_LIFECYCLE_STATES = {
     'healthy', 'observation_unreadable', 'dmk_review_not_scheduled',
     'dmk_review_unconfirmed', 'dmk_review_incomplete', 'dmk_review_source_context_limited',
     'dmk_review_sleep_blocked', 'dmk_review_dispatch_unresolved',
-    'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_moved',
+    'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_moved', 'dmk_review_nothing_new',
 }
 
 
@@ -1056,6 +1056,7 @@ class Monitor:
                 'dmk_review_dispatch_unresolved': 'daily memory review is waiting for confirmation of an earlier request',
                 'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input, but its paired conversation source could not be verified',
                 'dmk_review_source_moved': 'the paired conversation now runs on a native thread the daily memory review does not capture',
+                'dmk_review_nothing_new': 'nothing new was captured for more than a day while the conversation went on',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
         if target['kind'] == 'gateway_supervision':

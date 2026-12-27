@@ -14,12 +14,15 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 # DMK blocks a paired run with this reason when the enrolled entry continues
 # on a native session that neither its Codex binding nor its Claude selection
 # captures.
 UNSELECTED = 'native_source_unselected'
+# One daily cycle and an hour of grace, as for a fresh receipt.
+DAY = 90000
 
 def properties(unit, *keys):
     result = subprocess.run(
@@ -46,6 +49,80 @@ def unit_time(value):
     if not value:
         return None
     return int(subprocess.check_output(['date', '-d', value, '+%s'], text=True, timeout=2))
+
+
+def open_store(path):
+    # Never create journal files as the observing account inside the owner's
+    # store: read a live WAL through its existing files, or a closed store as
+    # immutable. None when it cannot be read that way.
+    path = Path(path).resolve(strict=True)
+    wal, shm = (Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm'))
+    if wal != shm:
+        return None
+    mode = 'mode=ro' if wal else 'immutable=1'
+    return sqlite3.connect(path.as_uri() + '?' + mode, uri=True, timeout=2)
+
+
+def turn_time(value):
+    # The Gateway wrote both ISO dates and '@<epoch>'.
+    if value.startswith('@'):
+        return float(value[1:])
+    at = datetime.fromisoformat(value[:19])
+    return at.replace(tzinfo=timezone.utc).timestamp()
+
+
+def nothing_new(inbox, registry, entry=None):
+    # Whether a completed turn has waited more than a day with no capture after
+    # it. Reads dates only. A store that is absent, empty or of another layout
+    # says nothing: the caller keeps its own state.
+    try:
+        con = open_store(inbox)
+        if con is None:
+            return False
+        try:
+            last = con.execute('SELECT max(recorded_ns) FROM observations WHERE error IS NULL').fetchone()[0]
+        finally:
+            con.close()
+        con = open_store(registry) if last else None
+        if con is None:
+            return False
+        try:
+            query = "SELECT t.started_at FROM turns t WHERE t.status = 'completed'"
+            if entry:
+                query += (' AND t.from_user_id = ? AND t.session_id IN'
+                          ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
+            waiting = None
+            for started, in con.execute(query + ' ORDER BY t.id DESC', entry or ()):
+                at = turn_time(started)
+                if at <= last / 1e9:
+                    break
+                waiting = at
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+        return False
+    return waiting is not None and time.time() - waiting > DAY
+
+
+def paired_gap(profile):
+    # What a slow or unfinished review must not hide: that the conversation is
+    # no longer captured. None when nothing says so.
+    try:
+        if paired_source(profile) == 'moved':
+            return 'dmk_review_source_moved'
+        config = read(Path(profile['state_dir']) / 'binding.json')
+        entry = (config['human_id'], config['binding']['selected_session_id'])
+        if nothing_new(Path(profile['state_dir']) / 'capture.sqlite', profile['conversation_db'], entry):
+            return 'dmk_review_nothing_new'
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        pass
+    return None
+
+
+def advancing(triage):
+    # A review that still has pages left and completed some in this cycle.
+    pages = triage.get('completed_pages')
+    return triage.get('state') == 'pending' and type(pages) is int and pages > 0
 
 
 def paired_source(profile):
@@ -76,15 +153,9 @@ def paired_source(profile):
         if not all(type(item) is str and item for item in sessions):
             return 'unknown'
         captured.update(sessions)
-    registry = Path(profile['conversation_db']).resolve(strict=True)
-    # Never create journal files as the observing account inside the owner's
-    # store: read a live WAL through its existing files, or a closed store as
-    # immutable.
-    wal, shm = (Path(str(registry) + suffix).exists() for suffix in ('-wal', '-shm'))
-    if wal != shm:
+    con = open_store(profile['conversation_db'])
+    if con is None:
         return 'unknown'
-    mode = 'mode=ro' if wal else 'immutable=1'
-    con = sqlite3.connect(registry.as_uri() + '?' + mode, uri=True, timeout=2)
     try:
         row = con.execute(
             'SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id = t.session_id'
@@ -161,6 +232,12 @@ def paired_review():
         return 'dmk_review_source_moved'
     if job.get('Result') != 'success' or (fresh and receipt.get('state') == 'blocked'):
         return 'dmk_review_sleep_blocked'
+    if fresh:
+        gap = paired_gap(profile)
+        if gap:
+            return gap
+        if advancing(triage):
+            return 'dmk_review_cycle_limited'
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
             or triage != status.get('sleep_triage') or triage.get('state') != 'caught_up'):
         return 'dmk_review_unconfirmed'
@@ -217,6 +294,15 @@ def classify():
         return 'dmk_review_incomplete'
     if sleep.get('state') == 'blocked':
         return 'dmk_review_sleep_blocked'
+    # Being slow is a warning; capturing nothing new is not being slow.
+    paired = profile.get('sleep_triage', {}).get('paired_profile')
+    gap = paired_gap(read(paired)) if paired else None
+    if gap:
+        return gap
+    # A paused capture was handed over: its silence is intended.
+    if (len(sys.argv) > 2 and phases[0].get('reason_code') != 'capture_paused'
+            and nothing_new(profile['inbox'], sys.argv[2])):
+        return 'dmk_review_nothing_new'
     if any(
         phase.get('state') in ('pending', 'deferred')
         and phase.get('reason_code') in ('navigation_budget_exhausted', 'index_budget_exhausted')
@@ -224,12 +310,13 @@ def classify():
     ):
         return 'dmk_review_cycle_limited'
     if sleep_selected:
+        if advancing(sleep):
+            return 'dmk_review_cycle_limited'
         if sleep.get('state') != 'caught_up':
             return 'dmk_review_unconfirmed'
     if status.get('state') == 'idle' and all(
             phase.get('state') in ('idle', 'complete') for phase in phases
     ) and backup == 'current':
-        paired = profile.get('sleep_triage', {}).get('paired_profile')
         if paired is None:
             return 'healthy'
         fired = unit_time(timer.get('LastTriggerUSec'))
@@ -259,6 +346,7 @@ def main():
     parser.add_argument('--inventory', type=Path, required=True)
     parser.add_argument('--target', required=True)
     parser.add_argument('--scope', choices=('system', 'user'), required=True)
+    parser.add_argument('--conversation-db', help="the body's conversation store, for a worker without a paired profile")
     args = parser.parse_args()
     # The observer chooses the same installed transport and inventory as SysOps.
     sys.path.insert(0, str(args.transport_module))
@@ -268,7 +356,8 @@ def main():
     validate(config)
     target, = [t for t in config['targets'] if t['id'] == args.target]
     process = subprocess.run(
-        target_command(target, ['/usr/bin/python3', '-I', '-B', '-', args.scope]),
+        target_command(target, ['/usr/bin/python3', '-I', '-B', '-', args.scope,
+                                *([args.conversation_db] if args.conversation_db else [])]),
         input=CHECK, capture_output=True, text=True, timeout=8, check=True,
     )
     if len(process.stdout) > 4096:

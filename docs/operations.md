@@ -476,7 +476,13 @@ another harness without a selection, is `dmk_review_source_moved` (error):
 paired review reads only captured threads, so new dialogue is not reviewed. It
 applies even when earlier packets were classified. A fresh paired or worker
 receipt blocked with DMK's `native_source_unselected` reason maps to the same
-error. Without a registry and bindings the probe can read (it never creates
+error. A review that is only slow (`dmk_review_cycle_limited`, warning) never
+hides this: the probe looks at the source first. It also compares dates: when a
+completed turn of the conversation has waited more than 25 hours with no capture
+after it, the state is `dmk_review_nothing_new` (error). For a worker without a
+paired profile, `--conversation-db` names the body's conversation store, and the
+comparison uses all its completed turns. A capture paused on purpose is not
+compared. Dates that cannot be read add no state. Without a registry and bindings the probe can read (it never creates
 journal files in the owner store), a quiet cycle stays the
 `dmk_review_no_eligible_input` warning. When that worker selects periodic
 backups, its same-cycle receipt must also report current protection and at

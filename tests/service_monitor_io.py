@@ -42,6 +42,7 @@ class Probes(unittest.TestCase):
         cases = [
             (dict(), phases, 'dmk_review_unconfirmed'),
             (dict(sleep_triage=dict(state='pending')), phases, 'dmk_review_unconfirmed'),
+            (dict(sleep_triage=dict(state='pending', completed_pages=32)), phases, 'dmk_review_cycle_limited'),
             (dict(sleep_triage=dict(state='caught_up')), phases, 'healthy'),
             (dict(sleep_triage=dict(state='blocked')), phases, 'dmk_review_sleep_blocked'),
             (dict(sleep_triage=dict(state='blocked', reason_code='native_source_unselected')),
@@ -249,6 +250,72 @@ class Probes(unittest.TestCase):
                 with (patch('sys.argv', ['probe', 'system']),
                       patch('subprocess.run', side_effect=commands),
                       patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                      redirect_stdout(output)):
+                    exec(CHECK, {})
+                self.assertEqual(json.loads(output.getvalue())['state'], expected)
+
+    def test_slow_review_never_hides_that_nothing_new_is_captured(self):
+        from contextlib import redirect_stdout
+        from datetime import datetime, timezone
+        from io import StringIO
+        import sqlite3
+        from dmk_lifecycle_probe import CHECK
+
+        now = int(time.time())
+        hour = 3600
+        iso = lambda at: datetime.fromtimestamp(at, timezone.utc).isoformat()
+        slow, nothing, moved = ('dmk_review_' + s for s in ('cycle_limited', 'nothing_new', 'source_moved'))
+        # last capture, completed turns (time, native thread), kind of body, state
+        cases = [
+            (now-20*hour, [(iso(now-30*hour), 'bound'), (iso(now-10*hour), 'bound')], 'paired', slow),
+            (now-60*hour, [(iso(now-50*hour), 'bound'), (iso(now-hour), 'bound')], 'paired', nothing),
+            (now-60*hour, [(f'@{now-50*hour}', 'bound')], 'paired', nothing),
+            (now-60*hour, [(iso(now-70*hour), 'bound')], 'paired', slow),
+            (now-2*hour, [(iso(now-hour), 'other')], 'paired', moved),
+            (now-60*hour, [(iso(now-50*hour), 'other')], 'store', nothing),
+            (now-20*hour, [(iso(now-10*hour), 'other')], 'store', slow),
+            (now-60*hour, [(iso(now-50*hour), 'other')], 'paused', slow),
+            (None, [(iso(now-50*hour), 'other')], 'store', slow),
+            (now-60*hour, [('not a date', 'other')], 'store', slow),
+        ]
+        for last, turns, kind, expected in cases:
+            with self.subTest(kind=kind, expected=expected, last=last), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                con = sqlite3.connect(state/'capture.sqlite')
+                con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                if last:
+                    con.execute('INSERT INTO observations VALUES (?, NULL)', (last*10**9,))
+                con.commit(); con.close()
+                con = sqlite3.connect(state/'native.sqlite3')
+                con.executescript('CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
+                                  'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
+                                  ' native_thread_id TEXT, status TEXT, started_at TEXT);'
+                                  "INSERT INTO sessions VALUES (1, 'bound');")
+                con.executemany("INSERT INTO turns(session_id, from_user_id, started_at, native_thread_id, status)"
+                                " VALUES (1, 7, ?, ?, 'completed')", turns)
+                con.commit(); con.close()
+                (state/'binding.json').write_text(json.dumps(dict(
+                    human_id=7, binding=dict(selected_session_id='bound'))))
+                (state/'pair.json').write_text(json.dumps(dict(
+                    state_dir=directory, conversation_db=str(state/'native.sqlite3'))))
+                paired = dict(paired_profile=str(state/'pair.json')) if kind == 'paired' else {}
+                worker = state/'worker.json'
+                worker.write_text(json.dumps(dict(state_dir=directory, inbox=str(state/'capture.sqlite'),
+                                                  sleep_triage=paired)))
+                phases = {name: dict(state='complete') for name in ('organization', 'index')}
+                phases['capture'] = (dict(state='idle', reason_code='capture_paused') if kind == 'paused' else
+                                     dict(state='pending', reason_code='navigation_budget_exhausted'))
+                (state/'worker-status.json').write_text(json.dumps(dict(
+                    schema='hmk.worker-status/v1', updated_ns=now*10**9, state='idle',
+                    backup=dict(state='current'), phases=phases,
+                    sleep_triage=dict(state='pending', completed_pages=32))))
+                commands = [
+                    Mock(stdout='LoadState=loaded\nActiveState=active\nTriggers=hmk-memory-worker.service\n'),
+                    Mock(stdout=f'LoadState=loaded\nExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
+                ]
+                arguments = ['probe', 'system'] + ([] if kind == 'paired' else [str(state/'native.sqlite3')])
+                output = StringIO()
+                with (patch('sys.argv', arguments), patch('subprocess.run', side_effect=commands),
                       redirect_stdout(output)):
                     exec(CHECK, {})
                 self.assertEqual(json.loads(output.getvalue())['state'], expected)
