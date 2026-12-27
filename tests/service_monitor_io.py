@@ -1,5 +1,6 @@
 """Critical-service truth, durable transitions and exact uncertain replay."""
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -42,7 +43,8 @@ class Probes(unittest.TestCase):
         cases = [
             (dict(), phases, 'dmk_review_unconfirmed'),
             (dict(sleep_triage=dict(state='pending')), phases, 'dmk_review_unconfirmed'),
-            (dict(sleep_triage=dict(state='caught_up')), phases, 'healthy'),
+            (dict(sleep_triage=dict(state='pending', completed_pages=32)), phases, 'dmk_review_source_not_compared'),
+            (dict(sleep_triage=dict(state='caught_up')), phases, 'dmk_review_source_not_compared'),
             (dict(sleep_triage=dict(state='blocked')), phases, 'dmk_review_sleep_blocked'),
             (dict(sleep_triage=dict(state='blocked', reason_code='native_source_unselected')),
              phases, 'dmk_review_source_moved'),
@@ -51,7 +53,7 @@ class Probes(unittest.TestCase):
             (dict(), dict(phases, capture=dict(state='pending',
                    reason_code='dispatch_unresolved')), 'dmk_review_dispatch_unresolved'),
             (dict(sleep_triage=dict(state='pending')), dict(phases, capture=dict(
-                   state='pending', reason_code='navigation_budget_exhausted')), 'dmk_review_cycle_limited'),
+                   state='pending', reason_code='navigation_budget_exhausted')), 'dmk_review_source_not_compared'),
         ]
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -95,11 +97,11 @@ class Probes(unittest.TestCase):
                 (True, str(now-5), str(now-3), 'success', 0, now, None, 'dmk_review_unconfirmed'),
                 (True, str(now-5), str(now-3), 'success', 0, now,
                  dict(state='current', verified_baselines=1), 'dmk_review_no_eligible_input'),
-                (True, str(now-5), str(now-3), 'success', 1, now, None, 'healthy'),
+                (True, str(now-5), str(now-3), 'success', 1, now, None, 'dmk_review_source_not_compared'),
                 (True, str(now-5), str(now-3), 'success', 1, now, {}, 'dmk_review_unconfirmed'),
                 (True, str(now-5), str(now-3), 'success', 1, now, dict(state='current', verified_baselines=0), 'dmk_review_unconfirmed'),
                 (True, str(now-5), str(now-3), 'exit-code', 1, now, dict(state='failed'), 'dmk_review_incomplete'),
-                (True, str(now-5), str(now-3), 'success', 1, now, dict(state='current', verified_baselines=1), 'healthy'),
+                (True, str(now-5), str(now-3), 'success', 1, now, dict(state='current', verified_baselines=1), 'dmk_review_source_not_compared'),
             ]
             for active, trigger, start, result, classified, stamp, backup, expected in cases:
                 with self.subTest(expected=expected, trigger=trigger, start=start, stamp=stamp):
@@ -157,9 +159,10 @@ class Probes(unittest.TestCase):
             ([claude, bound], 0, False, [claude], 'healthy'),
             ([bound, claude, other], 0, False, [claude], 'dmk_review_source_moved'),
             ([bound, claude], 0, False, [], 'dmk_review_source_moved'),
-            # An unreadable selection cannot verify the source: existing warning.
-            ([bound, claude], 0, False, 'malformed', 'dmk_review_no_eligible_input'),
-            ([bound, claude], 0, False, [None], 'dmk_review_no_eligible_input'),
+            # An unreadable selection cannot verify the source, whatever was reviewed.
+            ([bound, claude], 0, False, 'malformed', 'dmk_review_source_unreadable'),
+            ([bound, claude], 1, False, 'malformed', 'dmk_review_source_unreadable'),
+            ([bound, claude], 0, False, [None], 'dmk_review_source_unreadable'),
         ]
         for threads, classified, live, selection, expected in cases:
             with self.subTest(threads=threads, classified=classified, live=live, selection=selection), \
@@ -178,7 +181,7 @@ class Probes(unittest.TestCase):
                 con.executescript(
                     'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                     'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
-                    ' from_user_id INTEGER, native_thread_id TEXT);')
+                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);')
                 con.execute('INSERT INTO sessions VALUES (1, ?)', (bound,))
                 con.executemany('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
                                 ' VALUES (1, 7, ?)', [(thread,) for thread in threads])
@@ -188,6 +191,9 @@ class Probes(unittest.TestCase):
                 if not live:
                     con.close()
                     self.assertFalse(Path(str(registry) + '-wal').exists())
+                inbox = sqlite3.connect(state/'capture.sqlite')
+                inbox.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                inbox.commit(); inbox.close()
                 (state/'binding.json').write_text(json.dumps(dict(
                     human_id=7, binding=dict(selected_session_id=bound))))
                 profile = state/'paired.json'
@@ -253,6 +259,148 @@ class Probes(unittest.TestCase):
                     exec(CHECK, {})
                 self.assertEqual(json.loads(output.getvalue())['state'], expected)
 
+    def test_slow_review_never_hides_that_nothing_new_is_captured(self):
+        from contextlib import redirect_stdout
+        from datetime import datetime, timezone
+        from io import StringIO
+        import sqlite3
+        from dmk_lifecycle_probe import CHECK
+
+        now = int(time.time())
+        hour = 3600
+        iso = lambda ago: datetime.fromtimestamp(now-ago*hour, timezone.utc).isoformat()
+        slow, nothing, moved, unsure = ('dmk_review_' + s for s in (
+            'cycle_limited', 'nothing_new', 'source_moved', 'source_unreadable'))
+        # hours since the last capture; completed turns (end, native thread); body; state
+        cases = [
+            (20, [(iso(30), 'bound'), (iso(10), 'bound')], 'paired', slow),
+            (60, [(iso(50), 'bound'), (iso(1), 'bound')], 'paired', nothing),
+            (60, [(f'@{now-50*hour}', 'bound')], 'paired', nothing),
+            (60, [(iso(70), 'bound')], 'paired', slow),
+            (2, [(iso(1), 'other')], 'paired', moved),
+            (60, [(iso(50), 'other')], 'store', nothing),
+            (20, [(iso(10), 'other')], 'store', slow),
+            # The wait counts from the end of the turn, and IDs give no order.
+            (60, [(iso(24), 'other')], 'store', slow),
+            (60, [(iso(26), 'other'), (iso(70), 'other')], 'store', nothing),
+            (60, [(iso(50), 'other')], 'paused', slow),
+            # What cannot be compared clears nothing.
+            (None, [(iso(50), 'other')], 'store', unsure),
+            (None, [], 'store', slow),
+            (60, [('not a date', 'other')], 'store', unsure),
+            (60, [(None, 'other')], 'store', unsure),
+            (60, [('@NaN', 'other')], 'store', unsure),
+            (60, [('not a date', 'other'), (iso(48), 'other')], 'store', nothing),
+            (60, [(iso(48), 'other'), ('not a date', 'other')], 'store', nothing),
+            ('absent', [(iso(50), 'other')], 'store', unsure),
+            ('absent', [(iso(50), 'bound')], 'paired', unsure),
+            # An enrolled session that is gone is not a quiet one.
+            (60, [(iso(48), 'bound')], 'rebound', unsure),
+            (60, [], 'rebound', unsure),
+            (60, [(iso(48), 'bound')], 'unbound', unsure),
+            (60, [], 'paired', slow),
+            # No store is named: neither healthy nor slow.
+            (60, [(iso(50), 'other')], 'unnamed', 'dmk_review_source_not_compared'),
+        ]
+        for last, turns, kind, expected in cases:
+            for caught_up in (False, True):
+                with (self.subTest(kind=kind, expected=expected, last=last, caught_up=caught_up),
+                      tempfile.TemporaryDirectory() as directory):
+                    state = Path(directory)
+                    if last != 'absent':
+                        con = sqlite3.connect(state/'capture.sqlite')
+                        con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                        if last:
+                            con.execute('INSERT INTO observations VALUES (?, NULL)', ((now-last*hour)*10**9,))
+                        con.commit(); con.close()
+                    con = sqlite3.connect(state/'native.sqlite3')
+                    con.executescript(
+                        'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
+                        'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
+                        ' native_thread_id TEXT, status TEXT, completed_at TEXT);'
+                        "INSERT INTO sessions VALUES (1, '%s');" % ('replacement' if kind == 'rebound' else 'bound'))
+                    con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
+                                    " VALUES (1, 7, ?, ?, 'completed')", turns)
+                    con.commit(); con.close()
+                    (state/'binding.json').write_text(json.dumps(dict(
+                        human_id=7, binding=dict(selected_session_id=None if kind == 'unbound' else 'bound'))))
+                    (state/'pair.json').write_text(json.dumps(dict(
+                        state_dir=directory, conversation_db=str(state/'native.sqlite3'))))
+                    paired = dict(paired_profile=str(state/'pair.json')) if kind in ('paired', 'rebound', 'unbound') else {}
+                    worker = state/'worker.json'
+                    worker.write_text(json.dumps(dict(state_dir=directory, inbox=str(state/'capture.sqlite'),
+                                                      sleep_triage=paired)))
+                    phases = {name: dict(state='complete') for name in ('capture', 'organization', 'index')}
+                    if kind == 'paused':
+                        phases['capture'] = dict(state='idle', reason_code='capture_paused')
+                    (state/'worker-status.json').write_text(json.dumps(dict(
+                        schema='hmk.worker-status/v1', updated_ns=now*10**9, state='idle',
+                        backup=dict(state='current'), phases=phases,
+                        sleep_triage=dict(state='caught_up' if caught_up else 'pending', completed_pages=32,
+                                          classified_pages=1, source='paired_conversation', capture_complete=True))))
+                    commands = [
+                        Mock(stdout='LoadState=loaded\nActiveState=active\n'
+                                    f'Triggers=hmk-memory-worker.service\nLastTriggerUSec={now-5}\n'),
+                        Mock(stdout=f'LoadState=loaded\nActiveState=inactive\nExecMainStartTimestamp={now-3}\n'
+                                    f'ExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
+                    ]
+                    arguments = ['probe', 'system'] + ([] if kind in ('paired', 'rebound', 'unbound', 'unnamed') else [str(state/'native.sqlite3')])
+                    output = StringIO()
+                    with (patch('sys.argv', arguments), patch('subprocess.run', side_effect=commands),
+                          patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                          redirect_stdout(output)):
+                        exec(CHECK, {})
+                    self.assertEqual(json.loads(output.getvalue())['state'],
+                                     'healthy' if caught_up and expected == slow else expected)
+
+    def test_every_review_error_is_delivered_once_when_it_begins(self):
+        from service_monitor import DMK_LIFECYCLE_STATES
+        warnings = {'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_not_compared'}
+        errors = sorted(DMK_LIFECYCLE_STATES - warnings - {'healthy'})
+        day = 86400
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            cfg = configuration(path)
+            cfg['targets'] = [dict(id='review', resource_ref='fictional-memory', kind='dmk_lifecycle',
+                                   command=['/configured/dmk-lifecycle'])]
+            notices = {}
+            def call(method, route, value):
+                # The service's rule: one delivery per incident and state.
+                if value.get('processing_state') == 'open':
+                    notices.setdefault(value['incident_id'], (value['severity'], value['summary']))
+                return {k: value[k] for k in ('producer_id', 'incident_id', 'revision') if k in value}
+            client = Mock(); client.call.side_effect = call
+            monitor = Monitor(cfg, client)
+            now = 2_000_000_000
+            texts = {}
+            def see(reason, after=61):
+                nonlocal now
+                now += after
+                known = set(notices)
+                monitor.transition(cfg['targets'][0], reason, now)
+                monitor.flush()
+                return [notices[key] for key in notices if key not in known]
+            for error in errors:
+                see('healthy')
+                (severity, texts[error]), = see(error)
+                self.assertEqual(severity, 'error')
+            self.assertEqual(len(set(texts.values())), len(errors))
+            for before in sorted(DMK_LIFECYCLE_STATES):
+                for error in errors:
+                    if before == error:
+                        continue
+                    with self.subTest(before=before, error=error):
+                        see('healthy')
+                        see(before)
+                        self.assertEqual(see(error), [('error', texts[error])])
+                        # Repeated, hidden for a while and back: the same episode.
+                        hidden = 'dmk_review_cycle_limited' if before == 'healthy' else before
+                        self.assertEqual(see(error, 5) + see(error) + see(hidden) + see(error, day), [])
+                        # Away for more than a day: it begins again.
+                        see('dmk_review_cycle_limited')
+                        self.assertEqual(see(error, 2*day), [('error', texts[error])])
+            monitor.close()
+
     def test_supervised_pair_does_not_inherit_old_scope_or_empty_run_as_health(self):
         from contextlib import redirect_stdout
         from io import StringIO
@@ -271,7 +419,7 @@ class Probes(unittest.TestCase):
                 (str(now-5), now-6, 'paired_conversation', 1, 'dmk_review_unconfirmed'),
                 (str(now-5), now-3, 'previous_capture', 1, 'dmk_review_unconfirmed'),
                 (str(now-5), now-3, 'paired_conversation', 0, 'dmk_review_unconfirmed'),
-                (str(now-5), now-3, 'paired_conversation', 1, 'healthy'),
+                (str(now-5), now-3, 'paired_conversation', 1, 'dmk_review_source_not_compared'),
             ]
             for last, start, source, classified, expected in cases:
                 with self.subTest(last=last, source=source, classified=classified):
@@ -1105,6 +1253,50 @@ class HTTP(unittest.TestCase):
     start=http_contract.Contract.start
     tearDown=http_contract.Contract.tearDown
     call=http_contract.Contract.call
+
+    def test_a_source_gap_is_delivered_once_although_a_slow_notice_was_open(self):
+        self.process.terminate();self.process.communicate()
+        self.config['actors'][0]['grants'].append('observe')
+        self.config['actors'][0]['producers'] += ['fictional-services','fictional-observer']
+        self.path.write_text(json.dumps(self.config));self.start()
+        token=self.directory/'token';token.write_text(self.tokens['producer']);token.chmod(0o600)
+        cfg=configuration(self.directory);cfg['base_url']=self.base
+        cfg['targets']=[dict(id='review',resource_ref='fictional-memory',kind='dmk_lifecycle',
+                             command=['/configured/dmk-lifecycle'])]
+        monitor=Monitor(cfg)
+        def delivered():
+            database=sqlite3.connect(self.config['database'])
+            try:
+                rows=[json.loads(row[0]) for row in database.execute('SELECT projection FROM deliveries ORDER BY seq')]
+            finally:
+                database.close()
+            return [(row['severity'],row['processing_state']) for row in rows],rows
+        try:
+            now=int(time.time())-900
+            monitor.tick(lambda _:'dmk_review_cycle_limited',now=now-120)
+            # Cut while the gap is prepared, then another start with a later clock.
+            with patch('service_monitor.secrets.token_hex',side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    monitor.tick(lambda _:'dmk_review_nothing_new',now=now-60)
+            monitor.close();monitor=Monitor(cfg)
+            for step,reason in enumerate(('dmk_review_nothing_new',
+                                          'dmk_review_source_moved','dmk_review_unconfirmed',
+                                          'dmk_review_nothing_new')):
+                monitor.tick(lambda _,reason=reason:reason,now=now+step*61)
+            seen,rows=delivered()
+            self.assertEqual(monitor.db.execute('SELECT count(*) FROM outbox').fetchone()[0],0)
+            # Each error once, each before the closing of the notice it replaces.
+            self.assertEqual(seen,[('warning','open')]+[('error','open'),('info','resolved')]*3)
+            for row,text in zip(rows[1::2],('nothing new was captured','now runs on a native thread','could not be verified')):
+                self.assertIn(text,row['summary'])
+            for opened,closed in zip([rows[0]]+rows[1:5:2],rows[2::2]):
+                self.assertEqual(opened['incident_id'],closed['incident_id'])
+                self.assertIn('has not recovered',closed['summary'])
+            monitor.tick(lambda _:'healthy',now=now+400)
+            seen,rows=delivered()
+            self.assertEqual(seen[7:],[('info','resolved')])
+            self.assertEqual(rows[7]['incident_id'],rows[5]['incident_id'])
+        finally:monitor.close()
 
     def test_actual_core_accepts_scoped_failure_and_verified_recovery(self):
         self.process.terminate();self.process.communicate()
