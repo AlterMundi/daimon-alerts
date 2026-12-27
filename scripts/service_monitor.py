@@ -1112,13 +1112,12 @@ class Monitor:
         # in its ID keeps it to one, whatever is observed until it recovers.
         found = target['kind'] == 'dmk_lifecycle' and reason in DMK_SOURCE_GAPS
         mark = target['id'] + '-gap-'
+        replaced = None
         if found and prior and prior['processing_state'] == 'open' and not prior['incident_id'].startswith(mark):
             replaced = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
                             processing_state='resolved', severity='info',
                             summary=target['id'] + ': this notice is replaced by a more serious one. '
                                                    'The memory review has not recovered.')
-            with self.db:
-                self.db.execute('INSERT INTO outbox(content) VALUES(?)', (json.dumps(replaced, sort_keys=True),))
             prior = None
         if prior and prior['processing_state'] == 'open':
             # Renew a verified unchanged condition at most once per minute.
@@ -1158,6 +1157,10 @@ class Monitor:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO incidents VALUES(?,?)', (target['id'], raw))
             self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
+            if replaced:
+                # In the same transaction, and after the gap: a cut never leaves
+                # the closed notice alone.
+                self.db.execute('INSERT INTO outbox(content) VALUES(?)', (json.dumps(replaced, sort_keys=True),))
             if (active and value['revision'] == 1 and target['kind'] == 'unit'
                     and 'receiving_command' in target):
                 self.db.execute(

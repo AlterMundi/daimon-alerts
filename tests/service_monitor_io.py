@@ -159,9 +159,10 @@ class Probes(unittest.TestCase):
             ([claude, bound], 0, False, [claude], 'healthy'),
             ([bound, claude, other], 0, False, [claude], 'dmk_review_source_moved'),
             ([bound, claude], 0, False, [], 'dmk_review_source_moved'),
-            # An unreadable selection cannot verify the source: existing warning.
-            ([bound, claude], 0, False, 'malformed', 'dmk_review_no_eligible_input'),
-            ([bound, claude], 0, False, [None], 'dmk_review_no_eligible_input'),
+            # An unreadable selection cannot verify the source, whatever was reviewed.
+            ([bound, claude], 0, False, 'malformed', 'dmk_review_unconfirmed'),
+            ([bound, claude], 1, False, 'malformed', 'dmk_review_unconfirmed'),
+            ([bound, claude], 0, False, [None], 'dmk_review_unconfirmed'),
         ]
         for threads, classified, live, selection, expected in cases:
             with self.subTest(threads=threads, classified=classified, live=live, selection=selection), \
@@ -288,6 +289,9 @@ class Probes(unittest.TestCase):
             (None, [], 'store', slow),
             (60, [('not a date', 'other')], 'store', unsure),
             (60, [(None, 'other')], 'store', unsure),
+            (60, [('@NaN', 'other')], 'store', unsure),
+            (60, [('not a date', 'other'), (iso(48), 'other')], 'store', nothing),
+            (60, [(iso(48), 'other'), ('not a date', 'other')], 'store', nothing),
             ('absent', [(iso(50), 'other')], 'store', unsure),
             ('absent', [(iso(50), 'bound')], 'paired', unsure),
         ]
@@ -1214,20 +1218,27 @@ class HTTP(unittest.TestCase):
             return [(row['severity'],row['processing_state']) for row in rows],rows
         try:
             now=int(time.time())-900
-            for step,reason in enumerate(('dmk_review_cycle_limited','dmk_review_nothing_new',
+            monitor.tick(lambda _:'dmk_review_cycle_limited',now=now-120)
+            # Cut while the gap is prepared, then another start with a later clock.
+            with patch('service_monitor.secrets.token_hex',side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    monitor.tick(lambda _:'dmk_review_nothing_new',now=now-60)
+            monitor.close();monitor=Monitor(cfg)
+            for step,reason in enumerate(('dmk_review_nothing_new',
                                           'dmk_review_source_moved','dmk_review_unconfirmed',
                                           'dmk_review_nothing_new')):
                 monitor.tick(lambda _,reason=reason:reason,now=now+step*61)
             seen,rows=delivered()
-            self.assertEqual(seen,[('warning','open'),('info','resolved'),('error','open')])
-            self.assertIn('has not recovered',rows[1]['summary'])
-            self.assertEqual(rows[0]['incident_id'],rows[1]['incident_id'])
-            self.assertNotEqual(rows[1]['incident_id'],rows[2]['incident_id'])
-            self.assertIn('nothing new was captured',rows[2]['summary'])
+            self.assertEqual(monitor.db.execute('SELECT count(*) FROM outbox').fetchone()[0],0)
+            self.assertEqual(seen,[('warning','open'),('error','open'),('info','resolved')])
+            self.assertIn('nothing new was captured',rows[1]['summary'])
+            self.assertNotEqual(rows[0]['incident_id'],rows[1]['incident_id'])
+            self.assertIn('has not recovered',rows[2]['summary'])
+            self.assertEqual(rows[0]['incident_id'],rows[2]['incident_id'])
             monitor.tick(lambda _:'healthy',now=now+400)
             seen,rows=delivered()
             self.assertEqual(seen[3:],[('info','resolved')])
-            self.assertEqual(rows[3]['incident_id'],rows[2]['incident_id'])
+            self.assertEqual(rows[3]['incident_id'],rows[1]['incident_id'])
         finally:monitor.close()
 
     def test_actual_core_accepts_scoped_failure_and_verified_recovery(self):

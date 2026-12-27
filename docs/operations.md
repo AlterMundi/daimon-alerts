@@ -496,9 +496,10 @@ review. These gap states belong to the retired capture path and leave with its
 worker when the last body moves to the new core; the DMK conversation owns that
 retirement.
 
-Without a registry and bindings the probe can read (it never creates
-journal files in the owner store), a quiet cycle stays the
-`dmk_review_no_eligible_input` warning. When that worker selects periodic
+A profile that names a registry whose source cannot be verified is
+`dmk_review_unconfirmed` too, whatever earlier cycles reviewed. A profile that
+names none keeps the `dmk_review_no_eligible_input` warning on a quiet cycle.
+The probe never creates journal files in the owner store. When that worker selects periodic
 backups, its same-cycle receipt must also report current protection and at
 least one verified baseline.
 The same positive paired evidence is required when an existing supervised

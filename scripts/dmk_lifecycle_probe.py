@@ -9,6 +9,7 @@ import sys
 
 CHECK = r"""
 import json
+import math
 import shlex
 import sqlite3
 import subprocess
@@ -67,10 +68,15 @@ def open_store(path):
 
 def turn_time(value):
     # The Gateway wrote both UTC ISO dates and '@<epoch>'.
-    if value.startswith('@'):
-        return float(value[1:])
-    at = datetime.fromisoformat(value[:26].split('+')[0].rstrip('Z'))
-    return at.replace(tzinfo=timezone.utc).timestamp()
+    # None when it is neither.
+    try:
+        if value.startswith('@'):
+            at = float(value[1:])
+        else:
+            at = datetime.fromisoformat(value[:26].split('+')[0].rstrip('Z')).replace(tzinfo=timezone.utc).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return at if math.isfinite(at) else None
 
 
 def capture_gap(inbox, registry, entry=None):
@@ -95,10 +101,12 @@ def capture_gap(inbox, registry, entry=None):
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
             state, before = 'clear', time.time() - DAY
             for ended, in con.execute(query, entry or ()):
-                # Turns with no capture at all, or no date, prove neither.
-                if last is None or not ended:
+                # Turns with no capture at all, or no date, prove neither, and
+                # hide no other turn that does.
+                at = turn_time(ended)
+                if last is None or at is None:
                     state = 'unknown'
-                elif last / 1e9 < turn_time(ended) < before:
+                elif last / 1e9 < at < before:
                     return 'gap'
         finally:
             con.close()
@@ -113,8 +121,9 @@ def paired_gap(profile):
     if 'conversation_db' not in profile:
         return None
     try:
-        if paired_source(profile) == 'moved':
-            return 'dmk_review_source_moved'
+        source = paired_source(profile)
+        if source != 'current':
+            return 'dmk_review_source_moved' if source == 'moved' else 'dmk_review_unconfirmed'
         config = read(Path(profile['state_dir']) / 'binding.json')
         entry = (config['human_id'], config['binding']['selected_session_id'])
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
@@ -194,6 +203,12 @@ def classified_evidence(state, triage, profile):
 
 
 
+def protected(profile, backup):
+    verified = backup.get('verified_baselines')
+    return ('backup_profile' not in profile
+            or backup.get('state') == 'current' and type(verified) is int and verified >= 1)
+
+
 def paired_review():
     service = 'dmk-paired-sleep.service'
     timer = properties('dmk-paired-sleep.timer', 'LoadState', 'ActiveState', 'Triggers',
@@ -239,15 +254,14 @@ def paired_review():
         gap = paired_gap(profile)
         if gap:
             return gap
-        if advancing(triage) and triage == status.get('sleep_triage'):
+        if (advancing(triage) and triage == status.get('sleep_triage')
+                and receipt.get('capture_complete') is True and protected(profile, backup)):
             return 'dmk_review_cycle_limited'
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
             or triage != status.get('sleep_triage') or triage.get('state') != 'caught_up'):
         return 'dmk_review_unconfirmed'
-    if 'backup_profile' in profile:
-        verified = backup.get('verified_baselines')
-        if backup.get('state') != 'current' or type(verified) is not int or verified < 1:
-            return 'dmk_review_unconfirmed'
+    if not protected(profile, backup):
+        return 'dmk_review_unconfirmed'
     return classified_evidence(state, triage, profile)
 
 def this_cycle(timer, job, stamp, sleep):
