@@ -87,6 +87,9 @@ class ReadOnlyInbox:
             yield con
         finally: con.close()
 
+# A loaded host can take tens of seconds to load a local encoder.
+EMBEDDING_PROBE_SECONDS=45
+
 class Observer:
     def __init__(self,config):
         self.config=config; self.client=Client(config['base_url'],config['token_file'])
@@ -399,7 +402,8 @@ class Observer:
         atomic(path,dict(sample,attempt_at=now))
         try:
             result=subprocess.run(command,stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL,timeout=15)
+                                  stderr=subprocess.DEVNULL,
+                                  timeout=EMBEDDING_PROBE_SECONDS)
             healthy=result.returncode==0
         except (OSError,subprocess.TimeoutExpired):
             healthy=False
@@ -407,13 +411,19 @@ class Observer:
             incident=dict(incident,processing_state='resolved',severity='info',
                           updated_at=now,summary=f'{receiver} embedding space passed its live check.')
         elif not healthy and (not incident or incident['processing_state']=='resolved'):
+            # One miss can be host contention. The next sample confirms it.
+            missed_at=sample.get('missed_at')
+            if missed_at is None:
+                atomic(path,dict(attempt_at=now,checked_at=now,healthy=False,
+                                 incident=incident,missed_at=now))
+                return
             import uuid
             incident=dict(incident_id='embedding-'+uuid.uuid4().hex,
                 operation_id='embedding-'+hashlib.sha256(operation.encode()).hexdigest(),
                 phase='index',severity='error',problem_code='service_unavailable',
                 summary=f'{receiver} embedding space did not pass its live check.',
                 action='Check the selected model and its index. Recover through the memory producer and verify retrieval.',
-                source_at=now,updated_at=now,processing_state='open',work_preserved=True)
+                source_at=missed_at,updated_at=now,processing_state='open',work_preserved=True)
         atomic(path,dict(attempt_at=now,checked_at=now,healthy=healthy,incident=incident))
         if incident:
             self.project(incident)

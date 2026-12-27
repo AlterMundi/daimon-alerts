@@ -385,16 +385,19 @@ read-only SQLite. An empty eligible corpus may have no vectors. This check does
 not certify full historical index coverage. Rebind and reverify the command
 when the worker's runtime or profile path changes.
 
-The observer samples at most once per five minutes with a 15-second command
+The observer samples at most once per five minutes with a 45-second command
 deadline. It retains one private sample and uses the existing durable incident
-publisher. Repeated failures keep the same incident. A passing live probe moves
+publisher. One missed sample is retained as unhealthy and opens no incident,
+because a loaded host can miss a deadline; a second consecutive miss opens it,
+dated from the first. Repeated failures keep the same incident. A passing live probe moves
 that incident to resolved. The worker's indexing and backup alerts stay separate
 and require their own producer evidence. The probe never submits memory text,
 runs capture or backfill, or selects a provider. Explicitly bound external
 embedding spaces use one synthetic request per mode at this cadence.
 
 Use a bounded transient service for a memory-heavy local encoder. Size it from
-the measured peak and enforce a deadline shorter than the enclosing command.
+the measured peak and enforce a deadline shorter than the enclosing command,
+such as `RuntimeMaxSec=40s`, measured while the host is loaded.
 Keep the preexisting observer's own memory cap. If a binding is intentionally
 retired, retire its observation through the existing owner control before
 removing its configuration. Preserve the observer journal, publisher state and
