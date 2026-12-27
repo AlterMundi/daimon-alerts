@@ -118,6 +118,14 @@ def capture_gap(inbox, registry, entry=None):
                     return 'unknown'
                 query += (' AND t.from_user_id = ? AND t.session_id IN'
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'interaction_native_messages'").fetchone():
+                # An answer that the new core gave and the Gateway only wrote
+                # down, by the mark it left with it: nothing ran here to be
+                # captured. A store without that table has none.
+                query += (' AND NOT EXISTS (SELECT 1 FROM interaction_native_messages m WHERE m.local_turn = t.id'
+                          " AND m.native_turn GLOB 'newcore-turn:?*'"
+                          " AND m.item_id = 'newcore:' || substr(m.native_turn, 14))")
             state, before = 'clear', time.time() - DAY
             for ended, in con.execute(query, entry or ()):
                 # Turns with no capture at all, or no date, prove neither, and

@@ -269,9 +269,10 @@ class Probes(unittest.TestCase):
         now = int(time.time())
         hour = 3600
         iso = lambda ago: datetime.fromtimestamp(now-ago*hour, timezone.utc).isoformat()
+        mirror = ('newcore-turn:c:d', 'newcore:c:d')
         slow, nothing, moved, unsure = ('dmk_review_' + s for s in (
             'cycle_limited', 'nothing_new', 'source_moved', 'source_unreadable'))
-        # hours since the last capture; completed turns (end, native thread); body; state
+        # hours since the last capture; completed turns (end, native thread, mark of its message); body; state
         cases = [
             (20, [(iso(30), 'bound'), (iso(10), 'bound')], 'paired', slow),
             (60, [(iso(50), 'bound'), (iso(1), 'bound')], 'paired', nothing),
@@ -284,6 +285,17 @@ class Probes(unittest.TestCase):
             (60, [(iso(24), 'other')], 'store', slow),
             (60, [(iso(26), 'other'), (iso(70), 'other')], 'store', nothing),
             (60, [(iso(50), 'other')], 'paused', slow),
+            # An answer of the new core that the Gateway wrote down: nothing to capture, and it hides nothing.
+            (60, [(iso(50), 'bound', mirror)], 'paired', slow),
+            (60, [(iso(50), 'other', mirror)], 'store', slow),
+            (60, [('not a date', 'other', mirror)], 'store', slow),
+            (60, [(iso(50), 'other', mirror), (iso(48), 'other')], 'store', nothing),
+            (60, [(iso(48), 'bound'), (iso(50), 'bound', mirror)], 'paired', nothing),
+            # Only the whole mark says so.
+            (60, [(iso(50), 'other', ('native-turn', 'newcore:c:d'))], 'store', nothing),
+            (60, [(iso(50), 'other', ('newcore-turn:c:d', 'item'))], 'store', nothing),
+            (60, [(iso(50), 'other', ('newcore-turn:c:d', 'newcore:c:e'))], 'store', nothing),
+            (60, [(iso(50), 'other', ('newcore-turn:', 'newcore:'))], 'store', nothing),
             # What cannot be compared clears nothing.
             (None, [(iso(50), 'other')], 'store', unsure),
             (None, [], 'store', slow),
@@ -320,7 +332,12 @@ class Probes(unittest.TestCase):
                         ' native_thread_id TEXT, status TEXT, completed_at TEXT);'
                         "INSERT INTO sessions VALUES (1, '%s');" % ('replacement' if kind == 'rebound' else 'bound'))
                     con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
-                                    " VALUES (1, 7, ?, ?, 'completed')", turns)
+                                    " VALUES (1, 7, ?, ?, 'completed')", [turn[:2] for turn in turns])
+                    if any(len(turn) > 2 for turn in turns):  # an older store has no such table
+                        con.execute('CREATE TABLE interaction_native_messages(native_turn TEXT, item_id TEXT,'
+                                    ' local_turn INTEGER)')
+                        con.executemany('INSERT INTO interaction_native_messages VALUES (?, ?, ?)',
+                                        [(*turn[2], n) for n, turn in enumerate(turns, 1) if len(turn) > 2])
                     con.commit(); con.close()
                     (state/'binding.json').write_text(json.dumps(dict(
                         human_id=7, binding=dict(selected_session_id=None if kind == 'unbound' else 'bound'))))
