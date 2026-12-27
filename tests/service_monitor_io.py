@@ -1,5 +1,6 @@
 """Critical-service truth, durable transitions and exact uncertain replay."""
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -179,7 +180,7 @@ class Probes(unittest.TestCase):
                 con.executescript(
                     'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                     'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
-                    ' from_user_id INTEGER, native_thread_id TEXT);')
+                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);')
                 con.execute('INSERT INTO sessions VALUES (1, ?)', (bound,))
                 con.executemany('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
                                 ' VALUES (1, 7, ?)', [(thread,) for thread in threads])
@@ -189,6 +190,9 @@ class Probes(unittest.TestCase):
                 if not live:
                     con.close()
                     self.assertFalse(Path(str(registry) + '-wal').exists())
+                inbox = sqlite3.connect(state/'capture.sqlite')
+                inbox.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                inbox.commit(); inbox.close()
                 (state/'binding.json').write_text(json.dumps(dict(
                     human_id=7, binding=dict(selected_session_id=bound))))
                 profile = state/'paired.json'
@@ -263,62 +267,80 @@ class Probes(unittest.TestCase):
 
         now = int(time.time())
         hour = 3600
-        iso = lambda at: datetime.fromtimestamp(at, timezone.utc).isoformat()
-        slow, nothing, moved = ('dmk_review_' + s for s in ('cycle_limited', 'nothing_new', 'source_moved'))
-        # last capture, completed turns (time, native thread), kind of body, state
+        iso = lambda ago: datetime.fromtimestamp(now-ago*hour, timezone.utc).isoformat()
+        slow, nothing, moved, unsure = ('dmk_review_' + s for s in (
+            'cycle_limited', 'nothing_new', 'source_moved', 'unconfirmed'))
+        # hours since the last capture; completed turns (end, native thread); body; state
         cases = [
-            (now-20*hour, [(iso(now-30*hour), 'bound'), (iso(now-10*hour), 'bound')], 'paired', slow),
-            (now-60*hour, [(iso(now-50*hour), 'bound'), (iso(now-hour), 'bound')], 'paired', nothing),
-            (now-60*hour, [(f'@{now-50*hour}', 'bound')], 'paired', nothing),
-            (now-60*hour, [(iso(now-70*hour), 'bound')], 'paired', slow),
-            (now-2*hour, [(iso(now-hour), 'other')], 'paired', moved),
-            (now-60*hour, [(iso(now-50*hour), 'other')], 'store', nothing),
-            (now-20*hour, [(iso(now-10*hour), 'other')], 'store', slow),
-            (now-60*hour, [(iso(now-50*hour), 'other')], 'paused', slow),
-            (None, [(iso(now-50*hour), 'other')], 'store', slow),
-            (now-60*hour, [('not a date', 'other')], 'store', slow),
+            (20, [(iso(30), 'bound'), (iso(10), 'bound')], 'paired', slow),
+            (60, [(iso(50), 'bound'), (iso(1), 'bound')], 'paired', nothing),
+            (60, [(f'@{now-50*hour}', 'bound')], 'paired', nothing),
+            (60, [(iso(70), 'bound')], 'paired', slow),
+            (2, [(iso(1), 'other')], 'paired', moved),
+            (60, [(iso(50), 'other')], 'store', nothing),
+            (20, [(iso(10), 'other')], 'store', slow),
+            # The wait counts from the end of the turn, and IDs give no order.
+            (60, [(iso(24), 'other')], 'store', slow),
+            (60, [(iso(26), 'other'), (iso(70), 'other')], 'store', nothing),
+            (60, [(iso(50), 'other')], 'paused', slow),
+            # What cannot be compared clears nothing.
+            (None, [(iso(50), 'other')], 'store', unsure),
+            (None, [], 'store', slow),
+            (60, [('not a date', 'other')], 'store', unsure),
+            (60, [(None, 'other')], 'store', unsure),
+            ('absent', [(iso(50), 'other')], 'store', unsure),
+            ('absent', [(iso(50), 'bound')], 'paired', unsure),
         ]
         for last, turns, kind, expected in cases:
-            with self.subTest(kind=kind, expected=expected, last=last), tempfile.TemporaryDirectory() as directory:
-                state = Path(directory)
-                con = sqlite3.connect(state/'capture.sqlite')
-                con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
-                if last:
-                    con.execute('INSERT INTO observations VALUES (?, NULL)', (last*10**9,))
-                con.commit(); con.close()
-                con = sqlite3.connect(state/'native.sqlite3')
-                con.executescript('CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
-                                  'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
-                                  ' native_thread_id TEXT, status TEXT, started_at TEXT);'
-                                  "INSERT INTO sessions VALUES (1, 'bound');")
-                con.executemany("INSERT INTO turns(session_id, from_user_id, started_at, native_thread_id, status)"
-                                " VALUES (1, 7, ?, ?, 'completed')", turns)
-                con.commit(); con.close()
-                (state/'binding.json').write_text(json.dumps(dict(
-                    human_id=7, binding=dict(selected_session_id='bound'))))
-                (state/'pair.json').write_text(json.dumps(dict(
-                    state_dir=directory, conversation_db=str(state/'native.sqlite3'))))
-                paired = dict(paired_profile=str(state/'pair.json')) if kind == 'paired' else {}
-                worker = state/'worker.json'
-                worker.write_text(json.dumps(dict(state_dir=directory, inbox=str(state/'capture.sqlite'),
-                                                  sleep_triage=paired)))
-                phases = {name: dict(state='complete') for name in ('organization', 'index')}
-                phases['capture'] = (dict(state='idle', reason_code='capture_paused') if kind == 'paused' else
-                                     dict(state='pending', reason_code='navigation_budget_exhausted'))
-                (state/'worker-status.json').write_text(json.dumps(dict(
-                    schema='hmk.worker-status/v1', updated_ns=now*10**9, state='idle',
-                    backup=dict(state='current'), phases=phases,
-                    sleep_triage=dict(state='pending', completed_pages=32))))
-                commands = [
-                    Mock(stdout='LoadState=loaded\nActiveState=active\nTriggers=hmk-memory-worker.service\n'),
-                    Mock(stdout=f'LoadState=loaded\nExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
-                ]
-                arguments = ['probe', 'system'] + ([] if kind == 'paired' else [str(state/'native.sqlite3')])
-                output = StringIO()
-                with (patch('sys.argv', arguments), patch('subprocess.run', side_effect=commands),
-                      redirect_stdout(output)):
-                    exec(CHECK, {})
-                self.assertEqual(json.loads(output.getvalue())['state'], expected)
+            for caught_up in (False, True):
+                with (self.subTest(kind=kind, expected=expected, last=last, caught_up=caught_up),
+                      tempfile.TemporaryDirectory() as directory):
+                    state = Path(directory)
+                    if last != 'absent':
+                        con = sqlite3.connect(state/'capture.sqlite')
+                        con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                        if last:
+                            con.execute('INSERT INTO observations VALUES (?, NULL)', ((now-last*hour)*10**9,))
+                        con.commit(); con.close()
+                    con = sqlite3.connect(state/'native.sqlite3')
+                    con.executescript(
+                        'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
+                        'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
+                        ' native_thread_id TEXT, status TEXT, completed_at TEXT);'
+                        "INSERT INTO sessions VALUES (1, 'bound');")
+                    con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
+                                    " VALUES (1, 7, ?, ?, 'completed')", turns)
+                    con.commit(); con.close()
+                    (state/'binding.json').write_text(json.dumps(dict(
+                        human_id=7, binding=dict(selected_session_id='bound'))))
+                    (state/'pair.json').write_text(json.dumps(dict(
+                        state_dir=directory, conversation_db=str(state/'native.sqlite3'))))
+                    paired = dict(paired_profile=str(state/'pair.json')) if kind == 'paired' else {}
+                    worker = state/'worker.json'
+                    worker.write_text(json.dumps(dict(state_dir=directory, inbox=str(state/'capture.sqlite'),
+                                                      sleep_triage=paired)))
+                    phases = {name: dict(state='complete') for name in ('capture', 'organization', 'index')}
+                    if kind == 'paused':
+                        phases['capture'] = dict(state='idle', reason_code='capture_paused')
+                    (state/'worker-status.json').write_text(json.dumps(dict(
+                        schema='hmk.worker-status/v1', updated_ns=now*10**9, state='idle',
+                        backup=dict(state='current'), phases=phases,
+                        sleep_triage=dict(state='caught_up' if caught_up else 'pending', completed_pages=32,
+                                          classified_pages=1, source='paired_conversation', capture_complete=True))))
+                    commands = [
+                        Mock(stdout='LoadState=loaded\nActiveState=active\n'
+                                    f'Triggers=hmk-memory-worker.service\nLastTriggerUSec={now-5}\n'),
+                        Mock(stdout=f'LoadState=loaded\nActiveState=inactive\nExecMainStartTimestamp={now-3}\n'
+                                    f'ExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
+                    ]
+                    arguments = ['probe', 'system'] + ([] if kind == 'paired' else [str(state/'native.sqlite3')])
+                    output = StringIO()
+                    with (patch('sys.argv', arguments), patch('subprocess.run', side_effect=commands),
+                          patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                          redirect_stdout(output)):
+                        exec(CHECK, {})
+                    self.assertEqual(json.loads(output.getvalue())['state'],
+                                     'healthy' if caught_up and expected == slow else expected)
 
     def test_supervised_pair_does_not_inherit_old_scope_or_empty_run_as_health(self):
         from contextlib import redirect_stdout
@@ -1172,6 +1194,41 @@ class HTTP(unittest.TestCase):
     start=http_contract.Contract.start
     tearDown=http_contract.Contract.tearDown
     call=http_contract.Contract.call
+
+    def test_a_source_gap_is_delivered_once_although_a_slow_notice_was_open(self):
+        self.process.terminate();self.process.communicate()
+        self.config['actors'][0]['grants'].append('observe')
+        self.config['actors'][0]['producers'] += ['fictional-services','fictional-observer']
+        self.path.write_text(json.dumps(self.config));self.start()
+        token=self.directory/'token';token.write_text(self.tokens['producer']);token.chmod(0o600)
+        cfg=configuration(self.directory);cfg['base_url']=self.base
+        cfg['targets']=[dict(id='review',resource_ref='fictional-memory',kind='dmk_lifecycle',
+                             command=['/configured/dmk-lifecycle'])]
+        monitor=Monitor(cfg)
+        def delivered():
+            database=sqlite3.connect(self.config['database'])
+            try:
+                rows=[json.loads(row[0]) for row in database.execute('SELECT projection FROM deliveries ORDER BY seq')]
+            finally:
+                database.close()
+            return [(row['severity'],row['processing_state']) for row in rows],rows
+        try:
+            now=int(time.time())-900
+            for step,reason in enumerate(('dmk_review_cycle_limited','dmk_review_nothing_new',
+                                          'dmk_review_source_moved','dmk_review_unconfirmed',
+                                          'dmk_review_nothing_new')):
+                monitor.tick(lambda _,reason=reason:reason,now=now+step*61)
+            seen,rows=delivered()
+            self.assertEqual(seen,[('warning','open'),('info','resolved'),('error','open')])
+            self.assertIn('has not recovered',rows[1]['summary'])
+            self.assertEqual(rows[0]['incident_id'],rows[1]['incident_id'])
+            self.assertNotEqual(rows[1]['incident_id'],rows[2]['incident_id'])
+            self.assertIn('nothing new was captured',rows[2]['summary'])
+            monitor.tick(lambda _:'healthy',now=now+400)
+            seen,rows=delivered()
+            self.assertEqual(seen[3:],[('info','resolved')])
+            self.assertEqual(rows[3]['incident_id'],rows[2]['incident_id'])
+        finally:monitor.close()
 
     def test_actual_core_accepts_scoped_failure_and_verified_recovery(self):
         self.process.terminate();self.process.communicate()

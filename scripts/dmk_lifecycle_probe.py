@@ -23,6 +23,8 @@ from pathlib import Path
 UNSELECTED = 'native_source_unselected'
 # One daily cycle and an hour of grace, as for a fresh receipt.
 DAY = 90000
+# An unreadable comparison never clears a gap nor certifies health.
+GAP = {'gap': 'dmk_review_nothing_new', 'unknown': 'dmk_review_unconfirmed', 'clear': None}
 
 def properties(unit, *keys):
     result = subprocess.run(
@@ -64,59 +66,60 @@ def open_store(path):
 
 
 def turn_time(value):
-    # The Gateway wrote both ISO dates and '@<epoch>'.
+    # The Gateway wrote both UTC ISO dates and '@<epoch>'.
     if value.startswith('@'):
         return float(value[1:])
-    at = datetime.fromisoformat(value[:19])
+    at = datetime.fromisoformat(value[:26].split('+')[0].rstrip('Z'))
     return at.replace(tzinfo=timezone.utc).timestamp()
 
 
-def nothing_new(inbox, registry, entry=None):
-    # Whether a completed turn has waited more than a day with no capture after
-    # it. Reads dates only. A store that is absent, empty or of another layout
-    # says nothing: the caller keeps its own state.
+def capture_gap(inbox, registry, entry=None):
+    # 'gap' when a completed turn has waited more than a day, since it ended,
+    # with no capture after it; 'clear' when none has; 'unknown' when that
+    # cannot be established. Reads dates only.
     try:
         con = open_store(inbox)
         if con is None:
-            return False
+            return 'unknown'
         try:
             last = con.execute('SELECT max(recorded_ns) FROM observations WHERE error IS NULL').fetchone()[0]
         finally:
             con.close()
-        con = open_store(registry) if last else None
+        con = open_store(registry)
         if con is None:
-            return False
+            return 'unknown'
         try:
-            query = "SELECT t.started_at FROM turns t WHERE t.status = 'completed'"
+            query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed'"
             if entry:
                 query += (' AND t.from_user_id = ? AND t.session_id IN'
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
-            waiting = None
-            for started, in con.execute(query + ' ORDER BY t.id DESC', entry or ()):
-                at = turn_time(started)
-                if at <= last / 1e9:
-                    break
-                waiting = at
+            state, before = 'clear', time.time() - DAY
+            for ended, in con.execute(query, entry or ()):
+                # Turns with no capture at all, or no date, prove neither.
+                if last is None or not ended:
+                    state = 'unknown'
+                elif last / 1e9 < turn_time(ended) < before:
+                    return 'gap'
         finally:
             con.close()
+        return state
     except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
-        return False
-    return waiting is not None and time.time() - waiting > DAY
+        return 'unknown'
 
 
 def paired_gap(profile):
-    # What a slow or unfinished review must not hide: that the conversation is
-    # no longer captured. None when nothing says so.
+    # What a slow, quiet or unfinished review must not hide. None when the
+    # source is captured, or when this profile names no conversation to compare.
+    if 'conversation_db' not in profile:
+        return None
     try:
         if paired_source(profile) == 'moved':
             return 'dmk_review_source_moved'
         config = read(Path(profile['state_dir']) / 'binding.json')
         entry = (config['human_id'], config['binding']['selected_session_id'])
-        if nothing_new(Path(profile['state_dir']) / 'capture.sqlite', profile['conversation_db'], entry):
-            return 'dmk_review_nothing_new'
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
-        pass
-    return None
+        return 'dmk_review_unconfirmed'
+    return GAP[capture_gap(Path(profile['state_dir']) / 'capture.sqlite', profile['conversation_db'], entry)]
 
 
 def advancing(triage):
@@ -236,7 +239,7 @@ def paired_review():
         gap = paired_gap(profile)
         if gap:
             return gap
-        if advancing(triage):
+        if advancing(triage) and triage == status.get('sleep_triage'):
             return 'dmk_review_cycle_limited'
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
             or triage != status.get('sleep_triage') or triage.get('state') != 'caught_up'):
@@ -246,6 +249,18 @@ def paired_review():
         if backup.get('state') != 'current' or type(verified) is not int or verified < 1:
             return 'dmk_review_unconfirmed'
     return classified_evidence(state, triage, profile)
+
+def this_cycle(timer, job, stamp, sleep):
+    # The receipt belongs to the finished run of the last trigger, and that run
+    # captured the whole paired conversation.
+    fired = unit_time(timer.get('LastTriggerUSec'))
+    started = unit_time(job.get('ExecMainStartTimestamp'))
+    return not (fired is None or started is None or started < fired or stamp / 1e9 < started
+                or not -60 <= time.time() - fired <= 90000
+                or job.get('ActiveState') in ('active', 'activating')
+                or sleep.get('source') != 'paired_conversation'
+                or sleep.get('capture_complete') is not True)
+
 
 def classify():
     timer = properties('hmk-memory-worker.timer', 'LoadState', 'ActiveState', 'Triggers',
@@ -300,9 +315,10 @@ def classify():
     if gap:
         return gap
     # A paused capture was handed over: its silence is intended.
-    if (len(sys.argv) > 2 and phases[0].get('reason_code') != 'capture_paused'
-            and nothing_new(profile['inbox'], sys.argv[2])):
-        return 'dmk_review_nothing_new'
+    if not paired and len(sys.argv) > 2 and phases[0].get('reason_code') != 'capture_paused':
+        gap = GAP[capture_gap(profile['inbox'], sys.argv[2])]
+        if gap:
+            return gap
     if any(
         phase.get('state') in ('pending', 'deferred')
         and phase.get('reason_code') in ('navigation_budget_exhausted', 'index_budget_exhausted')
@@ -310,7 +326,7 @@ def classify():
     ):
         return 'dmk_review_cycle_limited'
     if sleep_selected:
-        if advancing(sleep):
+        if advancing(sleep) and (not paired or this_cycle(timer, job, stamp, sleep)):
             return 'dmk_review_cycle_limited'
         if sleep.get('state') != 'caught_up':
             return 'dmk_review_unconfirmed'
@@ -319,13 +335,7 @@ def classify():
     ) and backup == 'current':
         if paired is None:
             return 'healthy'
-        fired = unit_time(timer.get('LastTriggerUSec'))
-        started = unit_time(job.get('ExecMainStartTimestamp'))
-        if (fired is None or started is None or started < fired or stamp / 1e9 < started
-                or not -60 <= time.time() - fired <= 90000
-                or job.get('ActiveState') in ('active', 'activating')
-                or sleep.get('source') != 'paired_conversation'
-                or sleep.get('capture_complete') is not True):
+        if not this_cycle(timer, job, stamp, sleep):
             return 'dmk_review_unconfirmed'
         selected = read(paired)
         return classified_evidence(Path(selected['state_dir']), sleep, selected)

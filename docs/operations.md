@@ -477,12 +477,26 @@ paired review reads only captured threads, so new dialogue is not reviewed. It
 applies even when earlier packets were classified. A fresh paired or worker
 receipt blocked with DMK's `native_source_unselected` reason maps to the same
 error. A review that is only slow (`dmk_review_cycle_limited`, warning) never
-hides this: the probe looks at the source first. It also compares dates: when a
-completed turn of the conversation has waited more than 25 hours with no capture
-after it, the state is `dmk_review_nothing_new` (error). For a worker without a
-paired profile, `--conversation-db` names the body's conversation store, and the
-comparison uses all its completed turns. A capture paused on purpose is not
-compared. Dates that cannot be read add no state. Without a registry and bindings the probe can read (it never creates
+hides this: the probe looks at the source first.
+
+The probe also compares dates. When a completed turn has waited more than 25
+hours since it ended with no capture after it, the state is
+`dmk_review_nothing_new` (error). For a worker without a paired profile,
+`--conversation-db` names the body's conversation store and all its completed
+turns are compared; without the option nothing is. A capture paused on purpose
+is not compared. A comparison that cannot be made is `dmk_review_unconfirmed`:
+it neither clears a gap nor certifies health. Dates do not say what a turn
+holds, so a day whose only turns are ones the capture excludes, or activity of a
+conversation outside its selection, can also show this state.
+
+A gap found while a lesser notice is open closes that notice, saying that it is
+replaced and nothing recovered, and opens its own incident, because the service
+delivers once per incident and state. It stays one incident until a healthy
+review. These gap states belong to the retired capture path and leave with its
+worker when the last body moves to the new core; the DMK conversation owns that
+retirement.
+
+Without a registry and bindings the probe can read (it never creates
 journal files in the owner store), a quiet cycle stays the
 `dmk_review_no_eligible_input` warning. When that worker selects periodic
 backups, its same-cycle receipt must also report current protection and at

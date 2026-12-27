@@ -138,6 +138,10 @@ DMK_LIFECYCLE_STATES = {
 }
 
 
+# The conversation is not captured. This is not a slower or less certain review.
+DMK_SOURCE_GAPS = {'dmk_review_source_moved', 'dmk_review_nothing_new'}
+
+
 PROFILE_RENEWAL_STATES = {
     'healthy', 'observation_unreadable', 'renewal_failing', 'renewal_overdue',
     'profiles_expired', 'admission_renew_exhausted', 'admission_renew_repeated',
@@ -1103,6 +1107,19 @@ class Monitor:
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
                                             'admission_renew_exhausted') else 'error'
+        # The service delivers once per incident and state, so a gap found while a
+        # lesser notice is open needs its own incident to reach anybody. The mark
+        # in its ID keeps it to one, whatever is observed until it recovers.
+        found = target['kind'] == 'dmk_lifecycle' and reason in DMK_SOURCE_GAPS
+        mark = target['id'] + '-gap-'
+        if found and prior and prior['processing_state'] == 'open' and not prior['incident_id'].startswith(mark):
+            replaced = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
+                            processing_state='resolved', severity='info',
+                            summary=target['id'] + ': this notice is replaced by a more serious one. '
+                                                   'The memory review has not recovered.')
+            with self.db:
+                self.db.execute('INSERT INTO outbox(content) VALUES(?)', (json.dumps(replaced, sort_keys=True),))
+            prior = None
         if prior and prior['processing_state'] == 'open':
             # Renew a verified unchanged condition at most once per minute.
             # Keeping the state open preserves the existing delivery intent.
@@ -1114,7 +1131,7 @@ class Monitor:
         else:
             value = dict(schema='daimon-alerts/v1', producer_id=self.config['producer_id'],
                          receiving_scope=self.config['receiving_scope'], resource_ref=target['resource_ref'],
-                         incident_id=target['id'] + '-' + secrets.token_hex(12), operation_id='service-' + target['id'],
+                         incident_id=(mark if found else target['id'] + '-') + secrets.token_hex(12), operation_id='service-' + target['id'],
                          revision=1, phase='availability', problem_code=(
                              'worker_stalled' if target['kind'] in ('cgroup_memory','host_memory')
                              else 'service_unavailable'),
