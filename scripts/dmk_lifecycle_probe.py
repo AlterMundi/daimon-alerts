@@ -25,7 +25,10 @@ UNSELECTED = 'native_source_unselected'
 # One daily cycle and an hour of grace, as for a fresh receipt.
 DAY = 90000
 # An unreadable comparison never clears a gap nor certifies health.
-GAP = {'gap': 'dmk_review_nothing_new', 'unknown': 'dmk_review_unconfirmed', 'clear': None}
+GAP = {'gap': 'dmk_review_nothing_new', 'unknown': 'dmk_review_source_unreadable', 'clear': None}
+# Set only when every turn was compared with the captures, or when the capture
+# was handed over on purpose. Without it nothing reads as healthy or slow.
+compared = False
 
 def properties(unit, *keys):
     result = subprocess.run(
@@ -79,6 +82,13 @@ def turn_time(value):
     return at if math.isfinite(at) else None
 
 
+def compare(inbox, registry, entry=None):
+    global compared
+    found = capture_gap(inbox, registry, entry)
+    compared = found == 'clear'
+    return GAP[found]
+
+
 def capture_gap(inbox, registry, entry=None):
     # 'gap' when a completed turn has waited more than a day, since it ended,
     # with no capture after it; 'clear' when none has; 'unknown' when that
@@ -123,12 +133,12 @@ def paired_gap(profile):
     try:
         source = paired_source(profile)
         if source != 'current':
-            return 'dmk_review_source_moved' if source == 'moved' else 'dmk_review_unconfirmed'
+            return 'dmk_review_source_moved' if source == 'moved' else 'dmk_review_source_unreadable'
         config = read(Path(profile['state_dir']) / 'binding.json')
         entry = (config['human_id'], config['binding']['selected_session_id'])
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
-        return 'dmk_review_unconfirmed'
-    return GAP[capture_gap(Path(profile['state_dir']) / 'capture.sqlite', profile['conversation_db'], entry)]
+        return 'dmk_review_source_unreadable'
+    return compare(Path(profile['state_dir']) / 'capture.sqlite', profile['conversation_db'], entry)
 
 
 def advancing(triage):
@@ -329,8 +339,11 @@ def classify():
     if gap:
         return gap
     # A paused capture was handed over: its silence is intended.
-    if not paired and len(sys.argv) > 2 and phases[0].get('reason_code') != 'capture_paused':
-        gap = GAP[capture_gap(profile['inbox'], sys.argv[2])]
+    if not paired and phases[0].get('reason_code') == 'capture_paused':
+        global compared
+        compared = True
+    elif not paired and len(sys.argv) > 2:
+        gap = compare(profile['inbox'], sys.argv[2])
         if gap:
             return gap
     if any(
@@ -357,6 +370,8 @@ def classify():
 
 try:
     state = classify()
+    if state in ('healthy', 'dmk_review_cycle_limited') and not compared:
+        state = 'dmk_review_source_not_compared'
 except (KeyError, IndexError, TypeError, ValueError, OSError, sqlite3.Error,
         subprocess.SubprocessError):
     state = 'observation_unreadable'

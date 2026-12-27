@@ -135,11 +135,12 @@ DMK_LIFECYCLE_STATES = {
     'dmk_review_unconfirmed', 'dmk_review_incomplete', 'dmk_review_source_context_limited',
     'dmk_review_sleep_blocked', 'dmk_review_dispatch_unresolved',
     'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_moved', 'dmk_review_nothing_new',
+    'dmk_review_source_unreadable', 'dmk_review_source_not_compared',
 }
 
 
-# The conversation is not captured. This is not a slower or less certain review.
-DMK_SOURCE_GAPS = {'dmk_review_source_moved', 'dmk_review_nothing_new'}
+# An error state not seen for this long begins again: one daily cycle and an hour.
+DMK_ERROR_EPISODE_SECONDS = 90000
 
 
 PROFILE_RENEWAL_STATES = {
@@ -668,7 +669,9 @@ class Monitor:
                              'CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY, content TEXT);'
                              'CREATE TABLE IF NOT EXISTS runtime_counters(id TEXT PRIMARY KEY, content TEXT);'
                              'CREATE TABLE IF NOT EXISTS status(value TEXT);'
-                             'CREATE TABLE IF NOT EXISTS memory_recovery(id TEXT PRIMARY KEY, since INTEGER, sampled INTEGER);')
+                             'CREATE TABLE IF NOT EXISTS memory_recovery(id TEXT PRIMARY KEY, since INTEGER, sampled INTEGER);'
+                             'CREATE TABLE IF NOT EXISTS lifecycle_errors('
+                             'target TEXT, reason TEXT, seen INTEGER, PRIMARY KEY(target,reason));')
         binding = binding_digest(config)
         prior = self.db.execute('SELECT value FROM binding').fetchone()
         if prior and prior[0] != binding:
@@ -1038,6 +1041,9 @@ class Monitor:
                 os.close(fd)
         return report
 
+    def mark_lifecycle_error(self, target, reason, now):
+        self.db.execute('INSERT OR REPLACE INTO lifecycle_errors VALUES(?,?,?)', (target, reason, now))
+
     def transition(self, target, reason, now):
         identifier(target['id'])
         if reason not in REASONS:
@@ -1060,6 +1066,9 @@ class Monitor:
                 'dmk_review_dispatch_unresolved': 'daily memory review is waiting for confirmation of an earlier request',
                 'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input, but its paired conversation source could not be verified',
                 'dmk_review_source_moved': 'the paired conversation now runs on a native thread the daily memory review does not capture',
+                'observation_unreadable': 'the evidence of the daily memory review could not be read',
+                'dmk_review_source_unreadable': 'the captures, the conversation store or its selected sessions could not be read, so it is not known whether anything new is captured',
+                'dmk_review_source_not_compared': 'the daily review ran, but no conversation store is named to check that new turns are captured',
                 'dmk_review_nothing_new': 'nothing new was captured for more than a day while the conversation went on',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
@@ -1106,23 +1115,32 @@ class Monitor:
                     summary = previous
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
+                                            'dmk_review_source_not_compared',
                                             'admission_renew_exhausted') else 'error'
-        # The service delivers once per incident and state, so a gap found while a
-        # lesser notice is open needs its own incident to reach anybody. The mark
-        # in its ID keeps it to one, whatever is observed until it recovers.
-        found = target['kind'] == 'dmk_lifecycle' and reason in DMK_SOURCE_GAPS
-        mark = target['id'] + '-gap-'
+        # The service delivers once per incident and state, so an error that begins
+        # while another notice is open needs its own incident to reach anybody. It
+        # begins when it was not seen since the last healthy review, nor in the last
+        # day: a daily run in progress or a repeated state sends nothing again.
+        lifecycle = target['kind'] == 'dmk_lifecycle'
+        failing = lifecycle and active and severity == 'error'
         replaced = None
-        if found and prior and prior['processing_state'] == 'open' and not prior['incident_id'].startswith(mark):
-            replaced = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
-                            processing_state='resolved', severity='info',
-                            summary=target['id'] + ': this notice is replaced by a more serious one. '
-                                                   'The memory review has not recovered.')
-            prior = None
+        if failing:
+            seen = self.db.execute('SELECT seen FROM lifecycle_errors WHERE target=? AND reason=?',
+                                   (target['id'], reason)).fetchone()
+            begins = seen is None or now - seen[0] > DMK_ERROR_EPISODE_SECONDS
+            if begins and prior and prior['processing_state'] == 'open':
+                replaced = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
+                                processing_state='resolved', severity='info',
+                                summary=target['id'] + ': this notice is replaced by a new one. '
+                                                       'The memory review has not recovered.')
+                prior = None
         if prior and prior['processing_state'] == 'open':
             # Renew a verified unchanged condition at most once per minute.
             # Keeping the state open preserves the existing delivery intent.
             if active and prior['summary'] == summary and now - prior['updated_at'] < 60:
+                if failing:
+                    with self.db:
+                        self.mark_lifecycle_error(target['id'], reason, now)
                 return
             value = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
                          summary=summary, processing_state='open' if active else 'resolved',
@@ -1130,7 +1148,7 @@ class Monitor:
         else:
             value = dict(schema='daimon-alerts/v1', producer_id=self.config['producer_id'],
                          receiving_scope=self.config['receiving_scope'], resource_ref=target['resource_ref'],
-                         incident_id=(mark if found else target['id'] + '-') + secrets.token_hex(12), operation_id='service-' + target['id'],
+                         incident_id=target['id'] + '-' + secrets.token_hex(12), operation_id='service-' + target['id'],
                          revision=1, phase='availability', problem_code=(
                              'worker_stalled' if target['kind'] in ('cgroup_memory','host_memory')
                              else 'service_unavailable'),
@@ -1158,9 +1176,13 @@ class Monitor:
             self.db.execute('INSERT OR REPLACE INTO incidents VALUES(?,?)', (target['id'], raw))
             self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
             if replaced:
-                # In the same transaction, and after the gap: a cut never leaves
-                # the closed notice alone.
+                # In the same transaction, and after the new one: a cut never
+                # leaves the closed notice alone.
                 self.db.execute('INSERT INTO outbox(content) VALUES(?)', (json.dumps(replaced, sort_keys=True),))
+            if failing:
+                self.mark_lifecycle_error(target['id'], reason, now)
+            elif lifecycle and not active:
+                self.db.execute('DELETE FROM lifecycle_errors WHERE target=?', (target['id'],))
             if (active and value['revision'] == 1 and target['kind'] == 'unit'
                     and 'receiving_command' in target):
                 self.db.execute(

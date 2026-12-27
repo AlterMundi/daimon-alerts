@@ -483,21 +483,25 @@ The probe also compares dates. When a completed turn has waited more than 25
 hours since it ended with no capture after it, the state is
 `dmk_review_nothing_new` (error). For a worker without a paired profile,
 `--conversation-db` names the body's conversation store and all its completed
-turns are compared; without the option nothing is. A capture paused on purpose
-is not compared. A comparison that cannot be made is `dmk_review_unconfirmed`:
-it neither clears a gap nor certifies health. Dates do not say what a turn
+turns are compared. A comparison that cannot be made is
+`dmk_review_source_unreadable` (error), and one that nobody configured is
+`dmk_review_source_not_compared` (warning): neither clears a gap, and nothing
+reads as healthy or slow without a comparison. The one exception is a capture
+paused on purpose, whose work was handed over. Dates do not say what a turn
 holds, so a day whose only turns are ones the capture excludes, or activity of a
 conversation outside its selection, can also show this state.
 
-A gap found while a lesser notice is open closes that notice, saying that it is
-replaced and nothing recovered, and opens its own incident, because the service
-delivers once per incident and state. It stays one incident until a healthy
-review. These gap states belong to the retired capture path and leave with its
+The service delivers once per incident and state. So an error of this review
+that begins while another notice is open closes that notice, saying that it is
+replaced and nothing recovered, and opens its own incident. It begins when it was
+not seen since the last healthy review, nor in the last 25 hours: a state that
+repeats, or that shows only while the daily run is in progress, is delivered once.
+These gap states belong to the retired capture path and leave with its
 worker when the last body moves to the new core; the DMK conversation owns that
 retirement.
 
 A profile that names a registry whose source cannot be verified is
-`dmk_review_unconfirmed` too, whatever earlier cycles reviewed. A profile that
+`dmk_review_source_unreadable` too, whatever earlier cycles reviewed. A profile that
 names none keeps the `dmk_review_no_eligible_input` warning on a quiet cycle.
 The probe never creates journal files in the owner store. When that worker selects periodic
 backups, its same-cycle receipt must also report current protection and at
