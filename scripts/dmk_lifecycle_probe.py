@@ -105,7 +105,7 @@ def capture_gap(inbox, registry, entry=None):
         if con is None:
             return 'unknown'
         try:
-            query = "SELECT t.started_at, t.completed_at FROM turns t WHERE t.status = 'completed'"
+            query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed'"
             if entry:
                 # No turn of a session that is not there proves nothing. Both
                 # reads see the same moment of the store.
@@ -118,13 +118,16 @@ def capture_gap(inbox, registry, entry=None):
                     return 'unknown'
                 query += (' AND t.from_user_id = ? AND t.session_id IN'
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'interaction_native_messages'").fetchone():
+                # An answer that the new core gave and the Gateway only wrote
+                # down, by the mark it left with it: nothing ran here to be
+                # captured. A store without that table has none.
+                query += (' AND NOT EXISTS (SELECT 1 FROM interaction_native_messages m WHERE m.local_turn = t.id'
+                          " AND m.native_turn GLOB 'newcore-turn:?*'"
+                          " AND m.item_id = 'newcore:' || substr(m.native_turn, 14))")
             state, before = 'clear', time.time() - DAY
-            for began, ended in con.execute(query, entry or ()):
-                # Noted whole in one instant: the Gateway wrote down an answer
-                # that another engine gave. Nothing ran here to be captured. A
-                # date in whole seconds ('@<epoch>') cannot say that.
-                if ended == began and isinstance(ended, str) and '.' in ended:
-                    continue
+            for ended, in con.execute(query, entry or ()):
                 # Turns with no capture at all, or no date, prove neither, and
                 # hide no other turn that does.
                 at = turn_time(ended)
