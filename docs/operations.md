@@ -488,7 +488,9 @@ turns are compared. A comparison that cannot be made is
 `dmk_review_source_not_compared` (warning): neither clears a gap, and nothing
 reads as healthy or slow without a comparison. An enrolled conversation
 that is not in the store is unreadable, not quiet. The one exception is a capture
-paused on purpose, whose work was handed over. Dates do not say what a turn
+paused on purpose, whose work was handed over. A turn that began and ended in
+the same instant, to a fraction of a second, is not counted: the Gateway only
+wrote down an answer that another engine gave. Dates do not say what a turn
 holds, so a day whose only turns are ones the capture excludes, or activity of a
 conversation outside its selection, can also show this state.
 

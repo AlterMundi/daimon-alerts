@@ -105,7 +105,7 @@ def capture_gap(inbox, registry, entry=None):
         if con is None:
             return 'unknown'
         try:
-            query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed'"
+            query = "SELECT t.started_at, t.completed_at FROM turns t WHERE t.status = 'completed'"
             if entry:
                 # No turn of a session that is not there proves nothing. Both
                 # reads see the same moment of the store.
@@ -119,7 +119,12 @@ def capture_gap(inbox, registry, entry=None):
                 query += (' AND t.from_user_id = ? AND t.session_id IN'
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
             state, before = 'clear', time.time() - DAY
-            for ended, in con.execute(query, entry or ()):
+            for began, ended in con.execute(query, entry or ()):
+                # Noted whole in one instant: the Gateway wrote down an answer
+                # that another engine gave. Nothing ran here to be captured. A
+                # date in whole seconds ('@<epoch>') cannot say that.
+                if ended == began and isinstance(ended, str) and '.' in ended:
+                    continue
                 # Turns with no capture at all, or no date, prove neither, and
                 # hide no other turn that does.
                 at = turn_time(ended)

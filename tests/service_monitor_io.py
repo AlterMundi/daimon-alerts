@@ -181,7 +181,7 @@ class Probes(unittest.TestCase):
                 con.executescript(
                     'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                     'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
-                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);')
+                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT, started_at TEXT);')
                 con.execute('INSERT INTO sessions VALUES (1, ?)', (bound,))
                 con.executemany('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
                                 ' VALUES (1, 7, ?)', [(thread,) for thread in threads])
@@ -269,6 +269,7 @@ class Probes(unittest.TestCase):
         now = int(time.time())
         hour = 3600
         iso = lambda ago: datetime.fromtimestamp(now-ago*hour, timezone.utc).isoformat()
+        noted = iso(50).replace('+', '.128488427+')
         slow, nothing, moved, unsure = ('dmk_review_' + s for s in (
             'cycle_limited', 'nothing_new', 'source_moved', 'source_unreadable'))
         # hours since the last capture; completed turns (end, native thread); body; state
@@ -284,6 +285,13 @@ class Probes(unittest.TestCase):
             (60, [(iso(24), 'other')], 'store', slow),
             (60, [(iso(26), 'other'), (iso(70), 'other')], 'store', nothing),
             (60, [(iso(50), 'other')], 'paused', slow),
+            # Noted in one instant, an answer of another engine: nothing to capture, and it hides nothing.
+            (60, [(noted, 'bound', noted)], 'paired', slow),
+            (60, [(noted, 'other', noted)], 'store', slow),
+            (60, [(noted, 'other', noted), (iso(48), 'other')], 'store', nothing),
+            (60, [(f'@{now-50*hour}', 'other', f'@{now-50*hour}')], 'store', nothing),
+            (60, [(iso(50), 'other', iso(50))], 'store', nothing),
+            (60, [(None, 'other', None)], 'store', unsure),
             # What cannot be compared clears nothing.
             (None, [(iso(50), 'other')], 'store', unsure),
             (None, [], 'store', slow),
@@ -317,10 +325,11 @@ class Probes(unittest.TestCase):
                     con.executescript(
                         'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                         'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
-                        ' native_thread_id TEXT, status TEXT, completed_at TEXT);'
+                        ' native_thread_id TEXT, status TEXT, completed_at TEXT, started_at TEXT);'
                         "INSERT INTO sessions VALUES (1, '%s');" % ('replacement' if kind == 'rebound' else 'bound'))
-                    con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
-                                    " VALUES (1, 7, ?, ?, 'completed')", turns)
+                    con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id,"
+                                    " started_at, status) VALUES (1, 7, ?, ?, ?, 'completed')",
+                                    [(*turn, iso(100))[:3] for turn in turns])
                     con.commit(); con.close()
                     (state/'binding.json').write_text(json.dumps(dict(
                         human_id=7, binding=dict(selected_session_id=None if kind == 'unbound' else 'bound'))))
