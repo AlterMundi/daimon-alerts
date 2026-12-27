@@ -107,6 +107,15 @@ def capture_gap(inbox, registry, entry=None):
         try:
             query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed'"
             if entry:
+                # No turn of a session that is not there proves nothing. Both
+                # reads see the same moment of the store.
+                human, bound = entry
+                if type(human) is not int or type(bound) is not str or not bound:
+                    return 'unknown'
+                con.execute('BEGIN')
+                if con.execute('SELECT 1 FROM sessions WHERE codex_thread_id = ? LIMIT 1',
+                               (bound,)).fetchone() is None:
+                    return 'unknown'
                 query += (' AND t.from_user_id = ? AND t.session_id IN'
                           ' (SELECT id FROM sessions WHERE codex_thread_id = ?)')
             state, before = 'clear', time.time() - DAY

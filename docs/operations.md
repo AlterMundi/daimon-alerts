@@ -486,7 +486,8 @@ hours since it ended with no capture after it, the state is
 turns are compared. A comparison that cannot be made is
 `dmk_review_source_unreadable` (error), and one that nobody configured is
 `dmk_review_source_not_compared` (warning): neither clears a gap, and nothing
-reads as healthy or slow without a comparison. The one exception is a capture
+reads as healthy or slow without a comparison. An enrolled conversation
+that is not in the store is unreadable, not quiet. The one exception is a capture
 paused on purpose, whose work was handed over. Dates do not say what a turn
 holds, so a day whose only turns are ones the capture excludes, or activity of a
 conversation outside its selection, can also show this state.

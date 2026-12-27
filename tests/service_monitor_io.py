@@ -294,6 +294,11 @@ class Probes(unittest.TestCase):
             (60, [(iso(48), 'other'), ('not a date', 'other')], 'store', nothing),
             ('absent', [(iso(50), 'other')], 'store', unsure),
             ('absent', [(iso(50), 'bound')], 'paired', unsure),
+            # An enrolled session that is gone is not a quiet one.
+            (60, [(iso(48), 'bound')], 'rebound', unsure),
+            (60, [], 'rebound', unsure),
+            (60, [(iso(48), 'bound')], 'unbound', unsure),
+            (60, [], 'paired', slow),
             # No store is named: neither healthy nor slow.
             (60, [(iso(50), 'other')], 'unnamed', 'dmk_review_source_not_compared'),
         ]
@@ -313,15 +318,15 @@ class Probes(unittest.TestCase):
                         'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                         'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, from_user_id INTEGER,'
                         ' native_thread_id TEXT, status TEXT, completed_at TEXT);'
-                        "INSERT INTO sessions VALUES (1, 'bound');")
+                        "INSERT INTO sessions VALUES (1, '%s');" % ('replacement' if kind == 'rebound' else 'bound'))
                     con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
                                     " VALUES (1, 7, ?, ?, 'completed')", turns)
                     con.commit(); con.close()
                     (state/'binding.json').write_text(json.dumps(dict(
-                        human_id=7, binding=dict(selected_session_id='bound'))))
+                        human_id=7, binding=dict(selected_session_id=None if kind == 'unbound' else 'bound'))))
                     (state/'pair.json').write_text(json.dumps(dict(
                         state_dir=directory, conversation_db=str(state/'native.sqlite3'))))
-                    paired = dict(paired_profile=str(state/'pair.json')) if kind == 'paired' else {}
+                    paired = dict(paired_profile=str(state/'pair.json')) if kind in ('paired', 'rebound', 'unbound') else {}
                     worker = state/'worker.json'
                     worker.write_text(json.dumps(dict(state_dir=directory, inbox=str(state/'capture.sqlite'),
                                                       sleep_triage=paired)))
@@ -339,7 +344,7 @@ class Probes(unittest.TestCase):
                         Mock(stdout=f'LoadState=loaded\nActiveState=inactive\nExecMainStartTimestamp={now-3}\n'
                                     f'ExecStart={{ argv[]=/program --profile {worker} ; }}\n'),
                     ]
-                    arguments = ['probe', 'system'] + ([] if kind in ('paired', 'unnamed') else [str(state/'native.sqlite3')])
+                    arguments = ['probe', 'system'] + ([] if kind in ('paired', 'rebound', 'unbound', 'unnamed') else [str(state/'native.sqlite3')])
                     output = StringIO()
                     with (patch('sys.argv', arguments), patch('subprocess.run', side_effect=commands),
                           patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
