@@ -135,7 +135,7 @@ DMK_LIFECYCLE_STATES = {
     'dmk_review_unconfirmed', 'dmk_review_incomplete', 'dmk_review_source_context_limited',
     'dmk_review_sleep_blocked', 'dmk_review_dispatch_unresolved',
     'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_moved', 'dmk_review_nothing_new',
-    'dmk_review_source_unreadable', 'dmk_review_source_not_compared', 'dmk_review_memory_empty',
+    'dmk_review_source_unreadable', 'dmk_review_source_not_compared', 'dmk_review_decision_waiting',
 }
 
 
@@ -1070,7 +1070,7 @@ class Monitor:
                 'dmk_review_source_unreadable': 'the captures, the conversation store or its selected sessions could not be read, so it is not known whether anything new is captured',
                 'dmk_review_source_not_compared': 'the daily review ran, but no conversation store is named to check that new turns are captured',
                 'dmk_review_nothing_new': 'nothing new was captured for more than a day while the conversation went on',
-                'dmk_review_memory_empty': 'conversations are captured and classified, but the durable memory has no record at all: nobody has reviewed the candidates',
+                'dmk_review_decision_waiting': 'captured conversations have waited more than a week for the decision to remember each part or leave it out',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
         if target['kind'] == 'gateway_supervision':

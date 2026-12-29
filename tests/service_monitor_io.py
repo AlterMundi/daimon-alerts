@@ -226,33 +226,56 @@ class Probes(unittest.TestCase):
                     self.assertEqual(sorted(path.name for path in state.glob('native.sqlite3*')),
                                      ['native.sqlite3'])
 
-    def test_captures_with_an_empty_memory_are_never_healthy(self):
+    def test_captured_pieces_that_nobody_decided_are_never_healthy(self):
         from contextlib import redirect_stdout
         from io import StringIO
+        import os
         import sqlite3
         import time
         from dmk_lifecycle_probe import CHECK
 
-        now = int(time.time())
-        empty = 'dmk_review_memory_empty'
-        retained = dict(state='classified', decision={}, sources=[dict(item=0)])
-        cases = [
-            (retained, 0, 'caught_up', empty),
-            (dict(retained, state='needs_review'), 0, 'caught_up', empty),
-            (retained, 0, 'pending', empty),
-            (retained, 1, 'caught_up', 'healthy'),
-            # Nothing that somebody said was retained: an empty memory hides nothing.
-            (None, 0, 'caught_up', 'healthy'),
-            (dict(state='omitted', sources=[]), 0, 'caught_up', 'healthy'),
-            (retained, None, 'caught_up', 'observation_unreadable'),
-        ]
-        for packet, chapters, progress, expected in cases:
-            with self.subTest(packet=packet, chapters=chapters, progress=progress), \
-                    tempfile.TemporaryDirectory() as directory:
+        now, day = int(time.time()), 86400
+        waits = 'dmk_review_decision_waiting'
+        first = dict(source_id='7:file:0:120:abc', start_char=0)
+        second = dict(source_id='7:file:0:120:abc', start_char=1800)
+        voice = dict(source_id='7:file:0:900:def', start_char=0, original_input_ref='voz-ñ')
+        # As DMK v3.12.2 `apply_review` names the decisions of these pieces, which are
+        # 1800, 7 and 41 characters long, for the owner and the being below.
+        names = dict(first='sleep-human:5f2632ea597f9bd9265b8bd0d0f211d3cecf0a6ae85c7a6e35af6e2319144dae',
+                     second='sleep-human:2b23b085fa06e0b541599be0872fdc9ea1105fe76e77e67c37c2ab0086c520ce',
+                     voice='sleep-human:6e3d5865df1fa92fe2abdd2fefe36fa79486911c97c5d74d6203297f6f88dd7a')
+        everything = [first, second, voice]
+        dmk = 'id INTEGER PRIMARY KEY, record_uid TEXT, revision INTEGER, title TEXT, raw TEXT'
+        done = dict(first='applied', second='omitted', voice='applied')
+        cases = {
+            'nobody decided': dict(ledger=None, expected=waits),
+            'and the review is slow': dict(ledger=None, progress='pending', expected=waits),
+            'one is left': dict(ledger=dict(first='applied', voice='omitted'), expected=waits),
+            'one failed': dict(ledger=dict(done, second='failed'), expected=waits),
+            'all decided': dict(ledger=done),
+            'all left out': dict(ledger=dict.fromkeys(names, 'omitted')),
+            'decided for another owner': dict(ledger=done, owner='b' * 64, expected=waits),
+            'since this week': dict(ledger=None, age=6),
+            'not certain, and not decided': dict(ledger=None, state='needs_review', expected=waits),
+            'nothing was said': dict(ledger=None, state='no_dialogue', sources=[]),
+            'an operator left it out': dict(ledger=None, state='omitted'),
+            # What is wrong with the capture is told first.
+            'the capture is incomplete': dict(ledger=None, complete=False, expected='dmk_review_unconfirmed'),
+            'no library': dict(chapters=None, expected='observation_unreadable'),
+            'another table with that name': dict(chapters='unrelated TEXT', expected='observation_unreadable'),
+        }
+        for name, case in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 state = Path(directory)
-                (state/'triage'/'packets').mkdir(parents=True)
-                if packet is not None:
-                    (state/'triage'/'packets'/'one.json').write_text(json.dumps(packet))
+                packets = state/'triage'/'packets'
+                packets.mkdir(parents=True)
+                (state/'triage'/'cursor.json').write_text(json.dumps(
+                    dict(binding_sha256=case.get('owner', 'a' * 64))))
+                (packets/'one.json').write_text(json.dumps(dict(
+                    state=case.get('state', 'classified'), decision={},
+                    sources=case.get('sources', everything))))
+                since = now - case.get('age', 8) * day
+                os.utime(packets/'one.json', (since, since))
                 registry, library = state/'native.sqlite3', state/'library.db'
                 with sqlite3.connect(registry) as con:
                     con.executescript(
@@ -264,20 +287,26 @@ class Probes(unittest.TestCase):
                 with sqlite3.connect(state/'capture.sqlite') as con:
                     con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
                 con.close()
+                chapters = case.get('chapters', dmk)
                 if chapters is not None:
                     with sqlite3.connect(library) as con:
-                        con.execute('CREATE TABLE chapters(id INTEGER PRIMARY KEY)')
-                        con.executemany('INSERT INTO chapters VALUES (?)', [(n,) for n in range(chapters)])
+                        con.execute(f'CREATE TABLE chapters({chapters})')
+                        if case.get('ledger') is not None:
+                            con.execute('CREATE TABLE capture_events(event_key TEXT, event_id TEXT, state TEXT)')
+                            con.executemany('INSERT INTO capture_events VALUES (?, ?, ?)',
+                                            [(piece, names[piece], said) for piece, said in case['ledger'].items()])
                     con.close()
                 (state/'backup.json').write_text(json.dumps(dict(database=str(library))))
                 (state/'binding.json').write_text(json.dumps(dict(
-                    human_id=7, binding=dict(selected_session_id='bound'))))
+                    human_id=7, binding=dict(selected_session_id='bound', subject='fictional-being'))))
                 profile = state/'paired.json'
                 profile.write_text(json.dumps(dict(state_dir=directory, conversation_db=str(registry),
                                                    backup_profile=str(state/'backup.json'))))
+                progress = case.get('progress', 'caught_up')
                 triage = dict(state=progress, classified_pages=0, completed_pages=int(progress == 'pending'))
+                complete = case.get('complete', True)
                 (state/'receiving.json').write_text(json.dumps(dict(
-                    state=progress, capture_complete=True, triage=triage,
+                    state=progress if complete else 'pending', capture_complete=complete, triage=triage,
                     backup=dict(state='current', verified_baselines=1))))
                 (state/'worker-status.json').write_text(json.dumps(dict(
                     schema='hmk.worker-status/v1', owner='paired-sleep',
@@ -296,7 +325,7 @@ class Probes(unittest.TestCase):
                       patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
                       redirect_stdout(output)):
                     exec(CHECK, {})
-                self.assertEqual(json.loads(output.getvalue())['state'], expected)
+                self.assertEqual(json.loads(output.getvalue())['state'], case.get('expected', 'healthy'))
 
     def test_paired_run_blocked_on_unselected_native_source_is_source_moved(self):
         from contextlib import redirect_stdout

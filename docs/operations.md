@@ -439,8 +439,9 @@ per body. Its operator-selected command accepts only a closed
 `scripts/dmk_lifecycle_probe.py` uses the existing preventive SysOps transport,
 validates its inventory, and reads only the selected timer, worker, profile
 and bounded worker receipt. For paired review it also reads which native
-thread the enrolled conversation's latest turn used. It never reads
-conversation text or the memory store, starts a worker or invokes a provider. Use the receiving systemd scope
+thread the enrolled conversation's latest turn used, and which captured pieces
+were decided in the library's capture ledger. It never reads
+conversation text or a memory, starts a worker or invokes a provider. Use the receiving systemd scope
 and a private operator-owned SysOps inventory. Extend the current observer
 binding through `--extend-to` so existing incident revisions are preserved.
 
@@ -513,15 +514,21 @@ The same positive paired evidence is required when an existing supervised
 worker configures a separate paired review. Its earlier broad-scope receipts
 cannot qualify the newly selected conversation.
 
-Paired sleep classifies what it captured and writes no memory: each candidate is
-applied or omitted with DMK's `sleep_memory_review.py`. When classified dialogue is
-retained and the library named by the paired `backup_profile` has no memory at all,
-the state is `dmk_review_memory_empty` (error), also while the review is slow. The
-probe only asks whether that library has any record; it reads none. A library that
-cannot be read is `observation_unreadable`. One record is enough to clear it, so these
-checks do not certify that the candidates are being reviewed. This state belongs to
-paired sleep and leaves with it when the last body moves to the new core; the DMK
-conversation owns that retirement.
+Paired sleep classifies what it captured and writes no memory: somebody applies or
+omits each piece with DMK's `sleep_memory_review.py`. When a classified piece has
+waited more than seven days for that decision, whatever its score, the state is
+`dmk_review_decision_waiting` (error) instead of healthy or slow. A failure of the
+capture or of its evidence is told first. The days count from when the packet was
+written. The probe opens the library that the paired `backup_profile` names and reads
+the columns of two tables, and the identifiers and states of the decisions in
+`capture_events`. It reads no memory and no source text. A library that cannot be
+read, or that has not the shape of DMK's, is `observation_unreadable`. Without a
+`backup_profile` nothing is compared.
+
+This covers the standalone `dmk-paired-sleep` timer only. A supervised
+`hmk-memory-worker` with a paired profile has its own canonical library, and its
+pending decisions are not looked at. The state leaves with paired sleep when the last
+body moves to the new core; the DMK conversation owns that retirement.
 
 ### Operator profile renewal
 

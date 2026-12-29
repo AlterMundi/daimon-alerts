@@ -8,6 +8,7 @@ import sys
 
 
 CHECK = r"""
+import hashlib
 import json
 import math
 import shlex
@@ -24,6 +25,10 @@ from pathlib import Path
 UNSELECTED = 'native_source_unselected'
 # One daily cycle and an hour of grace, as for a fresh receipt.
 DAY = 90000
+# How long a classified piece may wait for a decision, and the most characters
+# that DMK puts in one.
+WAIT = 7 * 86400
+PIECE = 1800
 # An unreadable comparison never clears a gap nor certifies health.
 GAP = {'gap': 'dmk_review_nothing_new', 'unknown': 'dmk_review_source_unreadable', 'clear': None}
 # Set only when every turn was compared with the captures, or when the capture
@@ -236,23 +241,69 @@ def protected(profile, backup):
             or backup.get('state') == 'current' and type(verified) is int and verified >= 1)
 
 
-def never_remembered(state, profile):
-    # Paired sleep retains and classifies what was lived. It writes no memory:
-    # somebody applies or omits each candidate. True when dialogue was retained
-    # and the library that this profile protects has no memory at all.
+def waiting(state, profile):
+    # Paired sleep retains and classifies what was said. It writes no memory:
+    # somebody applies or omits each piece with DMK's sleep_memory_review.py, and
+    # that decision stays in the library's capture ledger. True when a piece has
+    # waited longer than WAIT for it. Reads identifiers and states only.
     if 'backup_profile' not in profile:
         return False
-    packets = (read(path) for path in (state / 'triage' / 'packets').glob('*.json'))
-    if not any(packet.get('state') in ('classified', 'needs_review') and packet.get('sources')
-               for packet in packets):
+    pieces = []
+    for path in (state / 'triage' / 'packets').glob('*.json'):
+        since = path.stat().st_mtime
+        if since > time.time() - WAIT:
+            continue
+        packet = read(path)
+        if packet['state'] in ('classified', 'needs_review'):
+            pieces += [(since, source) for source in packet['sources']]
+    if not pieces:
         return False
+    owner = read(state / 'triage' / 'cursor.json')['binding_sha256']
+    subject = read(state / 'binding.json')['binding']['subject']
     con = open_store(read(profile['backup_profile'])['database'])
     if con is None:
         raise ValueError('library unreadable')
     try:
-        return con.execute('SELECT 1 FROM chapters LIMIT 1').fetchone() is None
+        def columns(table):
+            return {row[1] for row in con.execute(f'PRAGMA table_info({table})')}
+        ledger = columns('capture_events')
+        if not {'id', 'record_uid', 'revision', 'title', 'raw'} <= columns('chapters') \
+                or ledger and not {'event_id', 'state'} <= ledger:
+            raise ValueError('not a DMK library')
+        # The ledger is created with the first decision.
+        decided = {row[0] for row in con.execute(
+            "SELECT event_id FROM capture_events WHERE state IN ('applied', 'omitted')"
+            " AND event_id GLOB 'sleep-human:*'")} if ledger else set()
     finally:
         con.close()
+    return any(not is_decided(source, owner, subject, decided)
+               for _, source in sorted(pieces, key=lambda piece: piece[0]))
+
+
+def is_decided(source, owner, subject, decided):
+    # DMK names a decision by the hash of its source, start and end. The packet
+    # keeps no end: a piece has at most PIECE characters, so each is tried.
+    if not decided:
+        return False
+    ref = source.get('original_input_ref')
+    start = source['start_char']
+    named = json.dumps([subject, ref, start] if ref else [owner, source['source_id'], start],
+                       ensure_ascii=False, separators=(',', ':'))
+    known = hashlib.sha256((named[:-1] + ',').encode())
+    for size in range(PIECE, 0, -1):
+        tried = known.copy()
+        tried.update(f'{start + size}]'.encode())
+        if 'sleep-human:' + tried.hexdigest() in decided:
+            return True
+    return False
+
+
+def unless_waiting(found, state, profile):
+    # Only what would read as healthy or slow: a failure of the capture or of
+    # its evidence is told first.
+    if found in ('healthy', 'dmk_review_cycle_limited') and waiting(state, profile):
+        return 'dmk_review_decision_waiting'
+    return found
 
 
 def paired_review():
@@ -300,17 +351,15 @@ def paired_review():
         gap = paired_gap(profile)
         if gap:
             return gap
-        if never_remembered(state, profile):
-            return 'dmk_review_memory_empty'
         if (advancing(triage) and triage == status.get('sleep_triage')
                 and receipt.get('capture_complete') is True and protected(profile, backup)):
-            return 'dmk_review_cycle_limited'
+            return unless_waiting('dmk_review_cycle_limited', state, profile)
     if (not fresh or receipt.get('state') != 'caught_up' or receipt.get('capture_complete') is not True
             or triage != status.get('sleep_triage') or triage.get('state') != 'caught_up'):
         return 'dmk_review_unconfirmed'
     if not protected(profile, backup):
         return 'dmk_review_unconfirmed'
-    return classified_evidence(state, triage, profile)
+    return unless_waiting(classified_evidence(state, triage, profile), state, profile)
 
 def this_cycle(timer, job, stamp, sleep):
     # The receipt belongs to the finished run of the last trigger, and that run
