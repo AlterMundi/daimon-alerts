@@ -519,7 +519,9 @@ retained and the library named by the paired `backup_profile` has no memory at a
 the state is `dmk_review_memory_empty` (error), also while the review is slow. The
 probe only asks whether that library has any record; it reads none. A library that
 cannot be read is `observation_unreadable`. One record is enough to clear it, so these
-checks do not certify that the candidates are being reviewed.
+checks do not certify that the candidates are being reviewed. This state belongs to
+paired sleep and leaves with it when the last body moves to the new core; the DMK
+conversation owns that retirement.
 
 ### Operator profile renewal
 
