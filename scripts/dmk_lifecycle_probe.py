@@ -82,6 +82,23 @@ def turn_time(value):
     return at if math.isfinite(at) else None
 
 
+def person_spoke(con):
+    # The one definition of a turn `t` of the person: the Gateway linked a
+    # message to it. An internal notice runs on the same account and has none,
+    # and an instruction that another session wrote is not the person's.
+    # Only whether the link exists is asked. A store that keeps no messages
+    # cannot say it.
+    kept = {name for name, in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    links = [f'SELECT {turn} FROM {table}' for table, turn in (
+        ('conversation_inputs', 'local_turn'), ('incoming_updates', 'turn_id'),
+        ('interaction_instructions', "json_extract(doc, '$.local_turn')")) if table in kept]
+    if not links:
+        raise ValueError('no record of messages')
+    if 'interaction_instructions' in kept and 'interaction_session_authors' in kept:
+        links[-1] += ' WHERE input_id NOT IN (SELECT input_id FROM interaction_session_authors)'
+    return 't.id IN (' + ' UNION ALL '.join(links) + ')'
+
+
 def compare(inbox, registry, entry=None):
     global compared
     found = capture_gap(inbox, registry, entry)
@@ -90,7 +107,7 @@ def compare(inbox, registry, entry=None):
 
 
 def capture_gap(inbox, registry, entry=None):
-    # 'gap' when a completed turn has waited more than a day, since it ended,
+    # 'gap' when a completed turn of the person has waited more than a day, since it ended,
     # with no capture after it; 'clear' when none has; 'unknown' when that
     # cannot be established. Reads dates only.
     try:
@@ -105,7 +122,7 @@ def capture_gap(inbox, registry, entry=None):
         if con is None:
             return 'unknown'
         try:
-            query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed'"
+            query = "SELECT t.completed_at FROM turns t WHERE t.status = 'completed' AND " + person_spoke(con)
             if entry:
                 # No turn of a session that is not there proves nothing. Both
                 # reads see the same moment of the store.
@@ -165,7 +182,7 @@ def advancing(triage):
 
 
 def paired_source(profile):
-    # Whether the paired conversation still runs on the bound native thread.
+    # Whether the person's latest turn ran on the bound native thread.
     # Paired review reads only the bound native thread. When the enrolled
     # conversation's latest turn ran on another native thread (for example a
     # changed general harness), its new dialogue is never reviewed.
@@ -199,7 +216,7 @@ def paired_source(profile):
         row = con.execute(
             'SELECT t.native_thread_id FROM turns t JOIN sessions s ON s.id = t.session_id'
             ' WHERE s.codex_thread_id = ? AND t.from_user_id = ?'
-            ' AND length(t.native_thread_id) > 0 ORDER BY t.id DESC LIMIT 1',
+            ' AND length(t.native_thread_id) > 0 AND ' + person_spoke(con) + ' ORDER BY t.id DESC LIMIT 1',
             (bound, config['human_id'])).fetchone()
     finally:
         con.close()

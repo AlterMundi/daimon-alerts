@@ -467,7 +467,7 @@ review gap. A subsequent quiet cycle may retain an earlier classified packet as
 qualification. Having no new dialogue is normal: a caught-up, fully captured
 cycle with no eligible input is healthy when the probe can also verify the
 paired source. For that, the paired profile's `conversation_db` registry must
-show the enrolled conversation's latest turn on a captured native thread:
+show the person's latest turn in the enrolled conversation on a captured native thread:
 the bound Codex thread (`binding.json` `selected_session_id`) or a Claude
 session the owner explicitly selected with `paired_sleep.py select-claude`
 (the session ids in the paired state's `claude-binding.json`). A latest turn on
@@ -479,20 +479,25 @@ receipt blocked with DMK's `native_source_unselected` reason maps to the same
 error. A review that is only slow (`dmk_review_cycle_limited`, warning) never
 hides this: the probe looks at the source first.
 
-The probe also compares dates. When a completed turn has waited more than 25
+The probe also compares dates. When a completed turn of the person has waited more than 25
 hours since it ended with no capture after it, the state is
 `dmk_review_nothing_new` (error). For a worker without a paired profile,
 `--conversation-db` names the body's conversation store and all its completed
-turns are compared. A comparison that cannot be made is
+turns of the person are compared. A comparison that cannot be made is
 `dmk_review_source_unreadable` (error), and one that nobody configured is
 `dmk_review_source_not_compared` (warning): neither clears a gap, and nothing
 reads as healthy or slow without a comparison. An enrolled conversation
 that is not in the store is unreadable, not quiet. The one exception is a capture
 paused on purpose, whose work was handed over. An answer that the new
 core gave and the Gateway only wrote down is not counted, by the mark that the
-Gateway leaves with it (`newcore-turn:` in its native messages). Dates do not say what a turn
-holds, so a day whose only turns are ones the capture excludes, or activity of a
-conversation outside its selection, can also show this state.
+Gateway leaves with it (`newcore-turn:` in its native messages). A turn is the person's
+when the Gateway linked a message to it (`conversation_inputs`, `incoming_updates`, or
+an instruction in `interaction_instructions` that no other session wrote): an internal
+notice runs on the same account and has none, so a conversation where only notices ran
+is quiet. A message added while a notice runs is linked too. The probe asks whether the
+link exists and reads no message. A store that keeps none of these tables is unreadable.
+A linked message that the capture excludes, or activity of a conversation outside its
+selection, can still show this state.
 
 The service delivers once per incident and state. So an error of this review
 that begins while another notice is open closes that notice, saying that it is

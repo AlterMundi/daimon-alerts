@@ -181,10 +181,14 @@ class Probes(unittest.TestCase):
                 con.executescript(
                     'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
                     'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
-                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);')
+                    ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);'
+                    'CREATE TABLE conversation_inputs(local_turn INTEGER);')
                 con.execute('INSERT INTO sessions VALUES (1, ?)', (bound,))
                 con.executemany('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
                                 ' VALUES (1, 7, ?)', [(thread,) for thread in threads])
+                con.execute('INSERT INTO conversation_inputs SELECT id FROM turns')
+                # An internal notice on another thread moves nothing.
+                con.execute("INSERT INTO turns(session_id, from_user_id, native_thread_id) VALUES (1, 7, 'notice')")
                 con.execute('INSERT INTO turns(session_id, from_user_id, native_thread_id)'
                             ' VALUES (1, 7, NULL)')
                 con.commit()
@@ -296,6 +300,20 @@ class Probes(unittest.TestCase):
             (60, [(iso(50), 'other', ('newcore-turn:c:d', 'item'))], 'store', nothing),
             (60, [(iso(50), 'other', ('newcore-turn:c:d', 'newcore:c:e'))], 'store', nothing),
             (60, [(iso(50), 'other', ('newcore-turn:', 'newcore:'))], 'store', nothing),
+            # A notice on the same account is nobody's message: it is no gap, and hides none.
+            (60, [(iso(50), 'bound', 'notice')], 'paired', slow),
+            (60, [(iso(50), 'other', 'notice'), ('not a date', 'other', 'notice')], 'store', slow),
+            (None, [(iso(50), 'bound', 'notice')], 'paired', slow),
+            (60, [(iso(48), 'bound'), (iso(50), 'bound', 'notice')], 'paired', nothing),
+            # Either way in links it, and a store without messages cannot say it.
+            (60, [(iso(50), 'bound', 'telegram')], 'paired', nothing),
+            (60, [(iso(50), 'bound', 'notice')], 'paired', unsure, ()),
+            (60, [(iso(50), 'other')], 'store', unsure, ()),
+            (60, [(iso(50), 'bound', 'telegram')], 'paired', nothing, ('incoming_updates',)),
+            # In a topic the link is the instruction; one that a session wrote is not the person's.
+            (60, [(iso(50), 'other', 'topic')], 'store', nothing),
+            (60, [(iso(50), 'other', 'session')], 'store', slow),
+            (60, [(iso(50), 'other', 'session'), (iso(49), 'other', 'topic')], 'store', nothing),
             # What cannot be compared clears nothing.
             (None, [(iso(50), 'other')], 'store', unsure),
             (None, [], 'store', slow),
@@ -314,7 +332,9 @@ class Probes(unittest.TestCase):
             # No store is named: neither healthy nor slow.
             (60, [(iso(50), 'other')], 'unnamed', 'dmk_review_source_not_compared'),
         ]
-        for last, turns, kind, expected in cases:
+        both = ('conversation_inputs', 'incoming_updates')
+        for last, turns, kind, expected, *kept in cases:
+            kept = kept[0] if kept else both
             for caught_up in (False, True):
                 with (self.subTest(kind=kind, expected=expected, last=last, caught_up=caught_up),
                       tempfile.TemporaryDirectory() as directory):
@@ -333,11 +353,27 @@ class Probes(unittest.TestCase):
                         "INSERT INTO sessions VALUES (1, '%s');" % ('replacement' if kind == 'rebound' else 'bound'))
                     con.executemany("INSERT INTO turns(session_id, from_user_id, completed_at, native_thread_id, status)"
                                     " VALUES (1, 7, ?, ?, 'completed')", [turn[:2] for turn in turns])
-                    if any(len(turn) > 2 for turn in turns):  # an older store has no such table
+                    for table, link in (('conversation_inputs', 'local_turn'), ('incoming_updates', 'turn_id')):
+                        if table in kept:
+                            con.execute(f'CREATE TABLE {table}({link} INTEGER)')
+                            con.executemany(f'INSERT INTO {table} VALUES (?)', [
+                                (n,) for n, turn in enumerate(turns, 1) if turn[2:] not in (('notice',), ('topic',), ('session',))
+                                and (turn[2:] == ('telegram',)) == (table == 'incoming_updates')])
+                    asked = [(n, turn[2]) for n, turn in enumerate(turns, 1) if turn[2:] in (('topic',), ('session',))]
+                    if asked:
+                        con.execute('CREATE TABLE interaction_instructions(input_id INTEGER, doc TEXT)')
+                        con.execute('CREATE TABLE interaction_session_authors(input_id INTEGER)')
+                        con.executemany('INSERT INTO interaction_instructions VALUES (?, ?)',
+                                        [(n, json.dumps(dict(local_turn=n))) for n, _ in asked])
+                        con.executemany('INSERT INTO interaction_session_authors VALUES (?)',
+                                        [(n,) for n, author in asked if author == 'session'])
+                    marked = [(*turn[2], n) for n, turn in enumerate(turns, 1)
+                              if len(turn) > 2 and isinstance(turn[2], tuple)]
+                    if marked:  # an older store has no such table
                         con.execute('CREATE TABLE interaction_native_messages(native_turn TEXT, item_id TEXT,'
                                     ' local_turn INTEGER)')
                         con.executemany('INSERT INTO interaction_native_messages VALUES (?, ?, ?)',
-                                        [(*turn[2], n) for n, turn in enumerate(turns, 1) if len(turn) > 2])
+                                        marked)
                     con.commit(); con.close()
                     (state/'binding.json').write_text(json.dumps(dict(
                         human_id=7, binding=dict(selected_session_id=None if kind == 'unbound' else 'bound'))))
