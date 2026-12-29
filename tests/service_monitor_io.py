@@ -226,6 +226,78 @@ class Probes(unittest.TestCase):
                     self.assertEqual(sorted(path.name for path in state.glob('native.sqlite3*')),
                                      ['native.sqlite3'])
 
+    def test_captures_with_an_empty_memory_are_never_healthy(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import sqlite3
+        import time
+        from dmk_lifecycle_probe import CHECK
+
+        now = int(time.time())
+        empty = 'dmk_review_memory_empty'
+        retained = dict(state='classified', decision={}, sources=[dict(item=0)])
+        cases = [
+            (retained, 0, 'caught_up', empty),
+            (dict(retained, state='needs_review'), 0, 'caught_up', empty),
+            (retained, 0, 'pending', empty),
+            (retained, 1, 'caught_up', 'healthy'),
+            # Nothing that somebody said was retained: an empty memory hides nothing.
+            (None, 0, 'caught_up', 'healthy'),
+            (dict(state='omitted', sources=[]), 0, 'caught_up', 'healthy'),
+            (retained, None, 'caught_up', 'observation_unreadable'),
+        ]
+        for packet, chapters, progress, expected in cases:
+            with self.subTest(packet=packet, chapters=chapters, progress=progress), \
+                    tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                (state/'triage'/'packets').mkdir(parents=True)
+                if packet is not None:
+                    (state/'triage'/'packets'/'one.json').write_text(json.dumps(packet))
+                registry, library = state/'native.sqlite3', state/'library.db'
+                with sqlite3.connect(registry) as con:
+                    con.executescript(
+                        'CREATE TABLE sessions(id INTEGER PRIMARY KEY, codex_thread_id TEXT);'
+                        'CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER,'
+                        ' from_user_id INTEGER, native_thread_id TEXT, status TEXT, completed_at TEXT);'
+                        "INSERT INTO sessions VALUES (1, 'bound');")
+                con.close()
+                with sqlite3.connect(state/'capture.sqlite') as con:
+                    con.execute('CREATE TABLE observations(recorded_ns INTEGER, error TEXT)')
+                con.close()
+                if chapters is not None:
+                    with sqlite3.connect(library) as con:
+                        con.execute('CREATE TABLE chapters(id INTEGER PRIMARY KEY)')
+                        con.executemany('INSERT INTO chapters VALUES (?)', [(n,) for n in range(chapters)])
+                    con.close()
+                (state/'backup.json').write_text(json.dumps(dict(database=str(library))))
+                (state/'binding.json').write_text(json.dumps(dict(
+                    human_id=7, binding=dict(selected_session_id='bound'))))
+                profile = state/'paired.json'
+                profile.write_text(json.dumps(dict(state_dir=directory, conversation_db=str(registry),
+                                                   backup_profile=str(state/'backup.json'))))
+                triage = dict(state=progress, classified_pages=0, completed_pages=int(progress == 'pending'))
+                (state/'receiving.json').write_text(json.dumps(dict(
+                    state=progress, capture_complete=True, triage=triage,
+                    backup=dict(state='current', verified_baselines=1))))
+                (state/'worker-status.json').write_text(json.dumps(dict(
+                    schema='hmk.worker-status/v1', owner='paired-sleep',
+                    updated_ns=now*10**9, sleep_triage=triage)))
+                commands = [
+                    Mock(stdout='LoadState=not-found\nActiveState=inactive\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=active\n'
+                                f'Triggers=dmk-paired-sleep.service\nLastTriggerUSec={now-5}\n'),
+                    Mock(stdout='LoadState=loaded\nActiveState=inactive\nResult=success\n'
+                                f'ExecMainStartTimestamp={now-3}\n'
+                                f'ExecStart={{ argv[]=/program --profile {profile} ; }}\n'),
+                ]
+                output = StringIO()
+                with (patch('sys.argv', ['probe', 'system']),
+                      patch('subprocess.run', side_effect=commands),
+                      patch('subprocess.check_output', side_effect=lambda args, **kw: args[2]),
+                      redirect_stdout(output)):
+                    exec(CHECK, {})
+                self.assertEqual(json.loads(output.getvalue())['state'], expected)
+
     def test_paired_run_blocked_on_unselected_native_source_is_source_moved(self):
         from contextlib import redirect_stdout
         from io import StringIO

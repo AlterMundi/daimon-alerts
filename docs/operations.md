@@ -511,8 +511,15 @@ backups, its same-cycle receipt must also report current protection and at
 least one verified baseline.
 The same positive paired evidence is required when an existing supervised
 worker configures a separate paired review. Its earlier broad-scope receipts
-cannot qualify the newly selected conversation. These operational checks do
-not certify a canonical memory write.
+cannot qualify the newly selected conversation.
+
+Paired sleep classifies what it captured and writes no memory: each candidate is
+applied or omitted with DMK's `sleep_memory_review.py`. When classified dialogue is
+retained and the library named by the paired `backup_profile` has no memory at all,
+the state is `dmk_review_memory_empty` (error), also while the review is slow. The
+probe only asks whether that library has any record; it reads none. A library that
+cannot be read is `observation_unreadable`. One record is enough to clear it, so these
+checks do not certify that the candidates are being reviewed.
 
 ### Operator profile renewal
 

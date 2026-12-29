@@ -236,6 +236,25 @@ def protected(profile, backup):
             or backup.get('state') == 'current' and type(verified) is int and verified >= 1)
 
 
+def never_remembered(state, profile):
+    # Paired sleep retains and classifies what was lived. It writes no memory:
+    # somebody applies or omits each candidate. True when dialogue was retained
+    # and the library that this profile protects has no memory at all.
+    if 'backup_profile' not in profile:
+        return False
+    packets = (read(path) for path in (state / 'triage' / 'packets').glob('*.json'))
+    if not any(packet.get('state') in ('classified', 'needs_review') and packet.get('sources')
+               for packet in packets):
+        return False
+    con = open_store(read(profile['backup_profile'])['database'])
+    if con is None:
+        raise ValueError('library unreadable')
+    try:
+        return con.execute('SELECT 1 FROM chapters LIMIT 1').fetchone() is None
+    finally:
+        con.close()
+
+
 def paired_review():
     service = 'dmk-paired-sleep.service'
     timer = properties('dmk-paired-sleep.timer', 'LoadState', 'ActiveState', 'Triggers',
@@ -281,6 +300,8 @@ def paired_review():
         gap = paired_gap(profile)
         if gap:
             return gap
+        if never_remembered(state, profile):
+            return 'dmk_review_memory_empty'
         if (advancing(triage) and triage == status.get('sleep_triage')
                 and receipt.get('capture_complete') is True and protected(profile, backup)):
             return 'dmk_review_cycle_limited'
