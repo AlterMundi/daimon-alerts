@@ -86,16 +86,26 @@ def person_spoke(con):
     # The one definition of a turn `t` of the person: the Gateway linked a
     # message to it. An internal notice runs on the same account and has none,
     # and an instruction that another session wrote is not the person's.
-    # Only whether the link exists is asked. A store that keeps no messages
-    # cannot say it.
+    # Only whether the links exist is asked. A store that keeps no messages, or
+    # an instruction whose author cannot be told, cannot say it: a doubtful
+    # turn taken as the person's would hide their real latest one.
     kept = {name for name, in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     links = [f'SELECT {turn} FROM {table}' for table, turn in (
-        ('conversation_inputs', 'local_turn'), ('incoming_updates', 'turn_id'),
-        ('interaction_instructions', "json_extract(doc, '$.local_turn')")) if table in kept]
+        ('conversation_inputs', 'local_turn'), ('incoming_updates', 'turn_id')) if table in kept]
+    if 'interaction_instructions' in kept:
+        turn = "json_extract(i.doc, '$.local_turn')"
+        linked = f'FROM interaction_instructions i WHERE {turn} IS NOT NULL'
+        if con.execute(f'SELECT 1 {linked} LIMIT 1').fetchone() and (
+                'interaction_session_authors' not in kept
+                or con.execute(f'SELECT 1 {linked} AND i.input_id IS NULL LIMIT 1').fetchone()
+                or con.execute('SELECT 1 FROM interaction_session_authors WHERE input_id IS NULL LIMIT 1').fetchone()):
+            raise ValueError('an instruction without a known author')
+        if 'interaction_session_authors' in kept:
+            linked += (' AND NOT EXISTS (SELECT 1 FROM interaction_session_authors a'
+                       ' WHERE a.input_id = i.input_id)')
+        links.append(f'SELECT {turn} {linked}')
     if not links:
         raise ValueError('no record of messages')
-    if 'interaction_instructions' in kept and 'interaction_session_authors' in kept:
-        links[-1] += ' WHERE input_id NOT IN (SELECT input_id FROM interaction_session_authors)'
     return 't.id IN (' + ' UNION ALL '.join(links) + ')'
 
 

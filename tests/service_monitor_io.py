@@ -277,6 +277,7 @@ class Probes(unittest.TestCase):
         slow, nothing, moved, unsure = ('dmk_review_' + s for s in (
             'cycle_limited', 'nothing_new', 'source_moved', 'source_unreadable'))
         # hours since the last capture; completed turns (end, native thread, mark of its message); body; state
+        both = ('conversation_inputs', 'incoming_updates')
         cases = [
             (20, [(iso(30), 'bound'), (iso(10), 'bound')], 'paired', slow),
             (60, [(iso(50), 'bound'), (iso(1), 'bound')], 'paired', nothing),
@@ -314,6 +315,17 @@ class Probes(unittest.TestCase):
             (60, [(iso(50), 'other', 'topic')], 'store', nothing),
             (60, [(iso(50), 'other', 'session')], 'store', slow),
             (60, [(iso(50), 'other', 'session'), (iso(49), 'other', 'topic')], 'store', nothing),
+            # Without its author, an instruction neither hides the person's latest turn nor their gap.
+            (30, [(iso(50), 'other', 'telegram'), (iso(49), 'bound', 'session')], 'paired',
+             moved),
+            (30, [(iso(50), 'other', 'telegram'), (iso(49), 'bound', 'session')], 'paired', unsure,
+             both, 'no authors'),
+            (60, [(iso(50), 'bound', 'topic')], 'paired', nothing),
+            (60, [(iso(50), 'bound', 'topic')], 'paired', unsure, both, 'null author'),
+            (60, [(iso(50), 'other', 'topic')], 'store', unsure, both, 'no authors'),
+            (60, [(iso(50), 'bound', 'topic')], 'paired', unsure, both, 'null input'),
+            # Stores with direct links only need no authors.
+            (60, [(iso(50), 'bound', 'telegram')], 'paired', nothing, both, 'no instructions'),
             # What cannot be compared clears nothing.
             (None, [(iso(50), 'other')], 'store', unsure),
             (None, [], 'store', slow),
@@ -332,9 +344,8 @@ class Probes(unittest.TestCase):
             # No store is named: neither healthy nor slow.
             (60, [(iso(50), 'other')], 'unnamed', 'dmk_review_source_not_compared'),
         ]
-        both = ('conversation_inputs', 'incoming_updates')
-        for last, turns, kind, expected, *kept in cases:
-            kept = kept[0] if kept else both
+        for last, turns, kind, expected, *rest in cases:
+            kept, broken = (*rest, None) if len(rest) == 1 else rest or (both, None)
             for caught_up in (False, True):
                 with (self.subTest(kind=kind, expected=expected, last=last, caught_up=caught_up),
                       tempfile.TemporaryDirectory() as directory):
@@ -360,13 +371,15 @@ class Probes(unittest.TestCase):
                                 (n,) for n, turn in enumerate(turns, 1) if turn[2:] not in (('notice',), ('topic',), ('session',))
                                 and (turn[2:] == ('telegram',)) == (table == 'incoming_updates')])
                     asked = [(n, turn[2]) for n, turn in enumerate(turns, 1) if turn[2:] in (('topic',), ('session',))]
-                    if asked:
+                    if asked or broken == 'no instructions':
                         con.execute('CREATE TABLE interaction_instructions(input_id INTEGER, doc TEXT)')
+                        con.executemany('INSERT INTO interaction_instructions VALUES (?, ?)', [
+                            (None if broken == 'null input' else n, json.dumps(dict(local_turn=n))) for n, _ in asked])
+                    if asked and broken != 'no authors':
                         con.execute('CREATE TABLE interaction_session_authors(input_id INTEGER)')
-                        con.executemany('INSERT INTO interaction_instructions VALUES (?, ?)',
-                                        [(n, json.dumps(dict(local_turn=n))) for n, _ in asked])
                         con.executemany('INSERT INTO interaction_session_authors VALUES (?)',
-                                        [(n,) for n, author in asked if author == 'session'])
+                                        [(n,) for n, author in asked if author == 'session']
+                                        + [(None,)] * (broken == 'null author'))
                     marked = [(*turn[2], n) for n, turn in enumerate(turns, 1)
                               if len(turn) > 2 and isinstance(turn[2], tuple)]
                     if marked:  # an older store has no such table

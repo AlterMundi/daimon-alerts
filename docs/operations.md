@@ -495,7 +495,8 @@ when the Gateway linked a message to it (`conversation_inputs`, `incoming_update
 an instruction in `interaction_instructions` that no other session wrote): an internal
 notice runs on the same account and has none, so a conversation where only notices ran
 is quiet. A message added while a notice runs is linked too. The probe asks whether the
-link exists and reads no message. A store that keeps none of these tables is unreadable.
+link exists and reads no message. A store that keeps none of these tables is unreadable,
+and so is one where the author of a linked instruction cannot be told.
 A linked message that the capture excludes, or activity of a conversation outside its
 selection, can still show this state.
 
