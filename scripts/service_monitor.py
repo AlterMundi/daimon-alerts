@@ -543,9 +543,12 @@ class Monitor:
         # One supervised unit per embodiment body: a host with several bodies
         # needs each body's own liveness, so allow up to 12 more unit checks.
         unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 12)
+        # A stopped timer is heard only by the check of its own job.
+        scheduled_checks = min(sum(t.get('kind') == 'scheduled_job' for t in targets), 12)
         if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
                 or not 1 <= len(targets) <= (16 + gateway_checks + app_checks + dmk_checks
-                                             + attention_checks + profile_checks + unit_checks)
+                                             + attention_checks + profile_checks + unit_checks
+                                             + scheduled_checks)
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
