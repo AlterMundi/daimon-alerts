@@ -805,6 +805,20 @@ class Probes(unittest.TestCase):
             with patch('service_monitor.read_json', side_effect=error):
                 self.assertEqual(probe(target), 'health_unavailable')
 
+    def test_a_home_without_its_list_is_not_healthy(self):
+        target = dict(kind='home_catalog', base_url='http://127.0.0.1:12345')
+        entry = dict(id='fictional', title='private title')
+        for value, expected in [([entry], 'healthy'), ([], 'health_unavailable'),
+                                ([entry, {}], 'health_unavailable'), ([{'id': 1}], 'health_unavailable'),
+                                ({'schema': 1, 'pins': []}, 'health_unavailable'),
+                                (None, 'health_unavailable')]:
+            with patch('service_monitor.read_json', return_value=value) as read:
+                self.assertEqual(probe(target), expected)
+                self.assertEqual(read.call_args.args, ('http://127.0.0.1:12345/catalog.json',))
+        for error in (OSError(), ValueError()):
+            with patch('service_monitor.read_json', side_effect=error):
+                self.assertEqual(probe(target), 'health_unavailable')
+
     def test_process_up_is_not_connected_or_operational(self):
         for status,expected in [({'running':False,'extension_connected':False},'daemon_unavailable'),
                                 ({'running':True,'extension_connected':False},'extension_disconnected'),

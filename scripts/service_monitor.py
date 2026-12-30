@@ -31,13 +31,13 @@ def local_url(value):
         raise ValueError('explicit loopback base required')
 
 
-def read_json(url, payload=None):
+def read_json(url, payload=None, limit=65536):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     request = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                                      headers={'Content-Type': 'application/json'})
     with opener.open(request, timeout=3) as response:
-        raw = response.read(65537)
-    if len(raw) > 65536:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError('bounded health response required')
     return json.loads(raw)
 
@@ -357,6 +357,16 @@ def probe(target):
             return 'healthy' if isinstance(value, dict) and value.get('ok') is True else 'health_unavailable'
         except (OSError, ValueError, TypeError):
             return 'health_unavailable'
+    if target['kind'] == 'home_catalog':
+        # A running Home whose index lost its list answers 404 to every
+        # publication. Only the presence of entries is read, never their content.
+        try:
+            value = read_json(target['base_url'].rstrip('/') + '/catalog.json', limit=4 * 1024 * 1024)
+            return ('healthy' if isinstance(value, list) and value
+                    and all(isinstance(e, dict) and isinstance(e.get('id'), str) for e in value)
+                    else 'health_unavailable')
+        except (OSError, ValueError, TypeError):
+            return 'health_unavailable'
     if target['kind'] == 'enrollment_registry':
         return target.get('_registry_state', 'observation_unreadable')
     if target['kind'] == 'incus_native':
@@ -573,7 +583,7 @@ class Monitor:
                         or any(not re.fullmatch(r'https://[a-z0-9-]{1,63}\.dmn\.homes', origin)
                                for origin in command[2:])):
                     raise ValueError('select one owning Conversation access probe and fixed Home roster')
-            elif target['kind'] in ('webbridge', 'http_health'):
+            elif target['kind'] in ('webbridge', 'http_health', 'home_catalog'):
                 local_url(target['base_url'])
             elif target['kind']=='https_health_group':
                 entries=target.get('endpoints')
