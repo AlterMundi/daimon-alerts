@@ -619,6 +619,17 @@ class Probes(unittest.TestCase):
                 Monitor.validate(dict(cfg, targets=[dict(t, id=f'web-{i}') for i, t in
                                                     enumerate(others * 5)]))
 
+    def test_scheduled_jobs_have_bounded_room_of_their_own(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = configuration(Path(directory))
+            job = lambda i: dict(id=f'job-{i}', resource_ref='host', kind='scheduled_job', scope='user', timer='job.timer',
+                                 unit='job.service', max_age_seconds=7200, max_run_seconds=300)
+            unit = lambda i: dict(id=f'unit-{i}', resource_ref='host', kind='unit', unit='body.service')
+            Monitor.validate(dict(cfg, targets=[unit(i) for i in range(28)] + [job(i) for i in range(12)]))
+            for units, jobs in ((28, 13), (29, 12)):
+                with self.subTest(units=units, jobs=jobs), self.assertRaises(ValueError):
+                    Monitor.validate(dict(cfg, targets=[unit(i) for i in range(units)] + [job(i) for i in range(jobs)]))
+
     def test_explicit_https_group_is_bounded_and_credential_free(self):
         target=dict(id='deployment',resource_ref='fictional-host',kind='https_health_group',
                     endpoints=[dict(id='one',url='https://one.example/interaction/health'),
