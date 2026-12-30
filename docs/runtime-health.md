@@ -26,6 +26,12 @@ Add only explicitly selected targets to an owner-private observer config:
   reports route/service unavailability without guessing whether the host, VPN or
   application caused it. This is external endpoint coverage, separate from the
   receiving host's native runtime/memory observations and provider acceptance.
+- `kind: home_catalog` with the loopback `base_url` of a Daimon Home reads its
+  public `/catalog.json` and requires a non-empty list of entries with an id. It
+  goes beside the Home's `unit` check: on 2026-12-30 an overwritten index made
+  every publication answer 404 for 13 minutes while the unit stayed active. Only
+  the presence of entries is observed; no title, link or content is retained.
+  Select it for a Home that has public entries.
 - `kind: provider_auth`, with a fixed operator-owned `command`, accepts only
   `dm.monitor.provider-auth/v1` and the closed states `healthy`,
   `provider_login_required`, or `provider_unavailable`. The command is bounded
