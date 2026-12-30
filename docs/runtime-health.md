@@ -285,8 +285,12 @@ existing target, authority and journal, then invoke the selected monitor with
 `--config OLD --extend-to NEW`. It drains retained exact publications before
 atomically recording the binding extension; exact retries use that receipt.
 Select NEW only after acknowledgment. History and pending work are preserved;
-this does not install another timer or authorize automatic repair. The existing
-16-target limit and bounded32extension receipts apply.
+this does not install another timer or authorize automatic repair. An
+observer accepts 16 targets of any kind. Some kinds make room for themselves
+beyond those, each up to its own bound: 12 `unit`, 12 `scheduled_job`, and the
+Gateway, application, DMK, profile and attention checks (`Monitor.validate`
+holds the numbers). A thirteenth of a kind takes one of the 16. The last 32
+extension receipts are kept.
 
 To remove a check whose service was retired, prepare NEW without that target and
 use `--config OLD --retire-to NEW`. It closes the incident of that check only,
@@ -318,8 +322,8 @@ public health endpoints from the receiving observer host. Its fields are exactly
 `id`, `resource_ref`, `kind` and `endpoints`, plus optional boolean `enabled`; each endpoint has only an opaque
 `id` and its complete HTTPS `url` ending in `/health`. Credentials, query strings,
 fragments, duplicate endpoints and unbounded lists are refused. The total across
-all such groups in one observer is at most four; the existing 16-target limit
-is unchanged. Configuration is an owner selection, not a remotely supplied URL.
+all such groups in one observer is at most four, and each group takes one of
+the 16 places of any kind. Configuration is an owner selection, not a remotely supplied URL.
 
 The group performs only the existing bounded JSON GET with TLS verification,
 no redirect or proxy, no authentication cookies and no model/browser operation.
