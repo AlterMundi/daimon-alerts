@@ -748,8 +748,11 @@ class Monitor:
         self.config = replacement
         return dict(refreshed_code=changed, receiving_health_verified=False, incidents_changed=False)
 
-    def relocate(self, replacement, now=None, *, reader_only=False):
-        """Reconcile an explicit physical move, preserving exact pending revisions."""
+    def relocate(self, replacement, now=None, *, reader_only=False, retire=False):
+        """Reconcile an explicit physical move, preserving exact pending revisions.
+
+        `retire` removes fixed targets instead of moving them: what they watched is gone.
+        """
         self.validate(replacement)
         if {k:v for k,v in self.config.items() if k != 'targets'} != {
                 k:v for k,v in replacement.items() if k != 'targets'}:
@@ -757,11 +760,18 @@ class Monitor:
         old = {t['id']:t for t in self.config['targets']}
         new = {t['id']:t for t in replacement['targets']}
         memory_kinds = {'host_memory', 'cgroup_memory'}
-        if (old.keys() != new.keys() or any((old[k]['kind'] != new[k]['kind']
+        if retire:
+            changed = [k for k in old if k not in new]
+            if not changed or any(old.get(k) != v for k,v in new.items()):
+                raise ValueError('retirement only removes targets, never adds or changes one')
+            if any(old[k]['kind'] == 'enrollment_registry' for k in changed):
+                raise ValueError('an enrollment registry is retired one enrollment at a time')
+        elif (old.keys() != new.keys() or any((old[k]['kind'] != new[k]['kind']
                 and {old[k]['kind'],new[k]['kind']} != memory_kinds)
                 or old[k]['kind'] == 'enrollment_registry' for k in old)):
             raise ValueError('relocation preserves fixed probe identities and kinds')
-        changed = [k for k in old if old[k] != new[k]]
+        else:
+            changed = [k for k in old if old[k] != new[k]]
         if not changed:
             raise ValueError('explicit changed placement required')
         if reader_only:
@@ -802,8 +812,8 @@ class Monitor:
                     raise ValueError('relocation cannot rewrite incident provenance')
                 value.update(revision=value['revision']+1, updated_at=max(now, value['updated_at']),
                              processing_state='resolved', severity='info',
-                             summary=key+': old placement observation retired.',
-                             action='Physical relocation retired this observation. Receiving health must be observed separately; source work and incident history remain retained.')
+                             summary=key+(': observation retired.' if retire else ': old placement observation retired.'),
+                             action='The operator removed this check because what it watched was retired. This closes the check only; it says nothing of the health of what replaced it.' if retire else 'Physical relocation retired this observation. Receiving health must be observed separately; source work and incident history remain retained.')
                 raw = json.dumps(value, sort_keys=True)
                 self.db.execute('UPDATE incidents SET content=? WHERE id=?', (raw,key))
                 self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
@@ -824,6 +834,8 @@ class Monitor:
                     history['previous_memory_recovery'][key] = list(row)
                 self.db.execute('DELETE FROM runtime_counters WHERE id=?', (key,))
                 self.db.execute('DELETE FROM memory_recovery WHERE id=?', (key,))
+                if retire:
+                    self.db.execute('DELETE FROM lifecycle_errors WHERE target=?', (key,))
             self.db.execute('INSERT INTO relocations(prior,selected,content) VALUES(?,?,?)',
                             (prior,selected,json.dumps(history,sort_keys=True)))
             # Bounded local placement/counter audit; published incident history
@@ -831,7 +843,7 @@ class Monitor:
             self.db.execute('DELETE FROM relocations WHERE seq NOT IN (SELECT seq FROM relocations ORDER BY seq DESC LIMIT 32)')
             self.db.execute('UPDATE binding SET value=? WHERE value=?', (selected,prior))
         self.config = replacement
-        return dict(relocated_targets=changed, receiving_health_verified=False)
+        return {'retired_targets' if retire else 'relocated_targets': changed, 'receiving_health_verified': False}
 
     def close(self):
         self.db.close(); self.lock.close()
@@ -1430,7 +1442,7 @@ def refresh_code_monitor(config, replacement, client=None):
             monitor.close()
 
 
-def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=False):
+def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=False, retire=False):
     """Resume the same move after an acknowledged binding switch or lost reply."""
     if {k:v for k,v in config.items() if k != 'targets'} != {
             k:v for k,v in replacement.items() if k != 'targets'}:
@@ -1447,7 +1459,7 @@ def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=
                     or bool(json.loads(row[2]).get('reader_only',False)) != reader_only):
                 raise ValueError('retained relocation receipt required')
             return dict(already_relocated=True, receiving_health_verified=False, reader_only=reader_only)
-        return monitor.relocate(replacement, now=now, reader_only=reader_only)
+        return monitor.relocate(replacement, now=now, reader_only=reader_only, retire=retire)
     finally:
         if monitor:
             monitor.close()
@@ -1489,6 +1501,8 @@ def main():
                         help='Select the same adapters from another installed release, preserving every observation')
     action.add_argument('--retire-remote',metavar='NAME',
                         help='Retire one remote availability record, preserving exact pending publications')
+    action.add_argument('--retire-to', type=Path, metavar='PRIVATE_CONFIG',
+                        help='Explicitly remove targets whose service was retired, closing only their own incidents')
     action.add_argument('--extend-to', type=Path, metavar='PRIVATE_CONFIG',
                         help='Explicitly add targets, preserving current observations and authority')
     args = parser.parse_args()
@@ -1504,6 +1518,9 @@ def main():
             return 0
         if args.extend_to:
             print(json.dumps(extend_monitor(config, json.loads(private_text(args.extend_to)))))
+            return 0
+        if args.retire_to:
+            print(json.dumps(relocate_monitor(config, json.loads(private_text(args.retire_to)),retire=True)))
             return 0
         if args.relocate_to:
             print(json.dumps(relocate_monitor(config, json.loads(private_text(args.relocate_to)))))
