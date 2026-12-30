@@ -288,6 +288,11 @@ Select NEW only after acknowledgment. History and pending work are preserved;
 this does not install another timer or authorize automatic repair. The existing
 16-target limit and bounded32extension receipts apply.
 
+To remove a check whose service was retired, prepare NEW without that target and
+use `--config OLD --retire-to NEW`. It closes the incident of that check only,
+keeps every other one as it is, and its retry sends nothing. It says nothing of
+the health of what replaced the service: that has its own check or observer.
+
 
 ## Local Matrix capability and listener health
 

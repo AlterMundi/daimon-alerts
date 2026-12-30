@@ -1186,6 +1186,40 @@ class Durable(unittest.TestCase):
         self.assertTrue(relocate_monitor(cfg,new,self.client)['already_relocated'])
         self.assertEqual(len(self.sent),count)
 
+    def test_retirement_closes_only_the_removed_check_and_its_retry_sends_nothing(self):
+        cfg = configuration(self.directory)
+        gone = dict(id='old-review', resource_ref='kit', kind='scheduled_job', scope='user', timer='old.timer',
+                    unit='old.service', max_age_seconds=7200, max_run_seconds=300)
+        cfg = dict(cfg, targets=cfg['targets']+[gone]); kept = [t for t in cfg['targets'] if t is not gone]
+        monitor = Monitor(cfg, self.client)
+        monitor.tick(lambda _: 'service_unavailable', now=10)
+        others = monitor.db.execute("SELECT id,content FROM incidents WHERE id!='old-review'").fetchall()
+        incident = json.loads(monitor.db.execute("SELECT content FROM incidents WHERE id='old-review'").fetchone()[0])
+        self.assertEqual(incident['processing_state'], 'open'); self.assertTrue(others)
+        with monitor.db:
+            monitor.db.execute("INSERT INTO lifecycle_errors VALUES('old-review','x',10)")
+        monitor.close()
+        new = dict(cfg, targets=kept)
+        for wrong in (cfg, dict(cfg, targets=kept[1:]+[dict(gone, id='another')]),
+                      dict(cfg, targets=[dict(kept[0], resource_ref='changed'), *kept[1:]]), dict(new, producer_id='another')):
+            with self.assertRaises(ValueError): relocate_monitor(cfg, wrong, self.client, now=11, retire=True)
+        with self.assertRaises(ValueError): relocate_monitor(cfg, new, self.client, now=11)
+        count = len(self.sent)
+        self.assertEqual(relocate_monitor(cfg, new, self.client, now=11, retire=True)['retired_targets'], ['old-review'])
+        self.assertEqual(len(self.sent), count+1)
+        closed = self.sent[-1]
+        self.assertEqual((closed['incident_id'], closed['processing_state'], closed['revision']),
+                         (incident['incident_id'], 'resolved', incident['revision']+1))
+        self.assertTrue(relocate_monitor(cfg, new, self.client, retire=True)['already_relocated'])
+        self.assertEqual(len(self.sent), count+1)
+        monitor = Monitor(new, self.client)
+        try:
+            self.assertEqual(monitor.db.execute("SELECT id,content FROM incidents WHERE id!='old-review'").fetchall(), others)
+            self.assertEqual(monitor.db.execute('SELECT count(*) FROM lifecycle_errors').fetchone()[0], 0)
+            status = monitor.tick(lambda _: 'service_unavailable', now=12)
+            self.assertNotIn('old-review', [t['id'] for t in status['targets']])
+        finally: monitor.close()
+
     def test_code_refresh_moves_adapter_scripts_and_keeps_every_observation(self):
         old_root, new_root = self.directory/'release-a', self.directory/'release-b'
         for root in (old_root, new_root):
