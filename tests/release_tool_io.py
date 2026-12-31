@@ -198,7 +198,7 @@ class Releases(unittest.TestCase):
     def test_an_ordinary_termination_leaves_its_record_and_runs_no_more(self):
         self.shape(1); self.shape(2)
         self.pick(1, fails=False)
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        for number in alerts_release.Termination.signals:
             handler, seen = signal.getsignal(number), []
             def unit(name, timeout):
                 seen.append(name)
@@ -211,6 +211,47 @@ class Releases(unittest.TestCase):
             self.assertEqual([e['outcome'] for e in self.log()[-2:]], ['started', 'interrupted'])
             self.assertEqual(signal.getsignal(number), handler)
             alerts_release.link(self.releases, 'current', self.releases/'alerts-2026.12.07.1')
+
+    def test_a_termination_at_any_line_leaves_an_ending_and_never_success(self):
+        """A real signal before each line of the tool that runs once the switch began."""
+        self.shape(1); self.shape(2)
+        self.pick(1, fails=False)
+        source = alerts_release.__file__
+        base = (self.releases/'history.jsonl').read_text()
+        for good, number in ((True, signal.SIGTERM), (False, signal.SIGHUP), (True, signal.SIGINT)):
+            line, sent = 0, True
+            while sent:
+                line, sent, count, begun = line + 1, False, 0, False
+                (self.releases/'history.jsonl').write_text(base)
+                alerts_release.link(self.releases, 'current', self.releases/'alerts-2026.12.07.1')
+                def trace(frame, event, arg):
+                    nonlocal count, sent, begun
+                    if frame.f_code.co_filename != source:
+                        return None
+                    if event == 'line' and not sent:
+                        begun = begun or frame.f_code.co_name == 'history'
+                        count += begun
+                        # Once the handlers are given back the record is closed.
+                        if count == line and getattr(signal.getsignal(number), '__name__', '') == 'arrive':
+                            sent = True
+                            os.kill(os.getpid(), number)
+                    return trace
+                with patch('alerts_release.subprocess.run', side_effect=AssertionError), \
+                        patch('alerts_release.verify', side_effect=alerts_release.described), \
+                        patch('alerts_release.unit_run', side_effect=lambda *_: (good, {})):
+                    sys.settrace(trace)
+                    try:
+                        code = run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'x.service')
+                    except SystemExit as end:
+                        code = end.code
+                    finally:
+                        sys.settrace(None)
+                if sent:
+                    outcomes = [e['outcome'] for e in self.log()[len(base.splitlines()):]]
+                    self.assertEqual(code, 128 + number, line)
+                    self.assertEqual((len(outcomes), outcomes[0]), (2, 'started'), line)
+                    self.assertIn(outcomes[1], ('interrupted', 'serving' if good else 'failed'), line)
+            self.assertGreater(line, 25)
 
     def unit(self, kind, shows, code=0):
         """Give unit_run these states of a unit, one per look; the last one stays.
@@ -245,7 +286,7 @@ class Releases(unittest.TestCase):
         # The run that is followed is lost or replaced: another one never answers for it.
         joined, lost, other = ('a', 'activating', 'success', '0', '0'), ('', 'inactive'), ('c', 'inactive')
         for shows in ([old, lost, other], [joined, going, lost, other], [joined, going, other], [joined, lost, other],
-                      [joined, ('a', 'failed', 'exit-code', '1', '1'), other], [old], [old, going], [old, lost],
+                      [joined, ('a', 'failed', 'exit-code', '1', '1'), other], [old], [old, going], [old, lost], [('a', ''), old, other],
                       [old, ('b', 'inactive', 'success', '2', '0')], [old, ('b', 'inactive', 'success', '0', '0')]):
             ok, _, orders = self.unit('oneshot', shows)
             self.assertEqual((ok, orders), (False, ['start']), shows)

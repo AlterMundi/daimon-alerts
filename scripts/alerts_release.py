@@ -235,7 +235,7 @@ def unit_run(unit, timeout):
             old, ended = before.get('InvocationID'), ('inactive', 'failed')
             # A start may only join a run that was already going: that one began
             # before the switch, so once it is seen to end well one more follows.
-            joined = bool(old) and before.get('ActiveState') not in ended
+            joined = bool(old) and before.get('ActiveState') in ('activating', 'active', 'deactivating')
             following, deadline = None, time.monotonic() + timeout
             start = True
             while time.monotonic() < deadline:
@@ -279,26 +279,45 @@ def unit_run(unit, timeout):
         return False, dict(error=type(error).__name__)
 
 
-@contextlib.contextmanager
-def ending_recorded():
-    """Let an ordinary termination unwind, so the switch records how it ended."""
-    def end(number, frame):
-        for each in ours:
-            signal.signal(each, signal.SIG_IGN)
-        raise SystemExit(128 + number)
+class Termination:
+    """Hold SIGINT, SIGTERM and SIGHUP while a switch and its record are written.
 
-    ours = (signal.SIGTERM, signal.SIGHUP)
-    before = [signal.signal(each, end) for each in ours]
-    try:
-        yield
-    finally:
-        for each, handler in zip(ours, before):
+    Only a running check is cut by them. At any other moment the signal waits,
+    so it never falls between a change and the line that tells it, and the
+    process ends with it, never with success, once that line is closed.
+    """
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __enter__(self):
+        self.code, self.checking = None, False
+        self.before = [signal.signal(each, self.arrive) for each in self.signals]
+        return self
+
+    def arrive(self, number, frame):
+        self.code = self.code or 128 + number
+        if self.checking:
+            self.checking = False
+            raise SystemExit(self.code)
+
+    def check(self, *args):
+        try:
+            self.checking = True
+            if self.code:
+                raise SystemExit(self.code)
+            return unit_run(*args)
+        finally:
+            self.checking = False
+
+    def __exit__(self, *error):
+        for each, handler in zip(self.signals, self.before):
             signal.signal(each, handler)
+        if self.code:
+            raise SystemExit(self.code)
 
 
 def select(args):
     target = release_dir(args.releases, args.tag)
-    with locked(args.releases), ending_recorded():
+    with locked(args.releases), Termination() as termination:
         meta = verify(target)
         current = args.releases / 'current'
         prior = current.resolve() if current.is_symlink() else None
@@ -318,7 +337,7 @@ def select(args):
             if prior:
                 link(args.releases, 'previous', prior)
             for unit in args.check_unit:
-                ok, checks[unit] = unit_run(unit, args.timeout)
+                ok, checks[unit] = termination.check(unit, args.timeout)
                 if not ok:
                     outcome = 'failed'
                     raise SystemExit(f'{unit} failed on {args.tag}; current stays on {args.tag}: '
