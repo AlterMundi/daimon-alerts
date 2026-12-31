@@ -305,6 +305,9 @@ when a check fails the new release stays selected, `history.jsonl` says `failed`
 and the repair is a newer release. None is selected after a newer tag, below the
 highest `database_version` already selected, or without a core over one that has
 it. There is no `rollback`: to return to earlier code, tag it as a new release.
+A `started` line with no final one is an installation cut short: its release may be
+current with checks unseen. Run those units by hand or select a newer release,
+since `select` of the current one answers that it is already current.
 `gc` keeps only current and previous (their release.json stays in `retired/`),
 `status` reports the tags and whether their files still match. Units and
 observer targets name paths under `current/`, so a release switch never changes
