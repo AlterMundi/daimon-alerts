@@ -15,6 +15,9 @@ pass for 10 minutes. A pass that does not read one repeats its last state with
 check has its own 5-minute answer on the observed host, so a provider failure can
 be seen up to about 10 minutes late.
 Every other kind is read on every pass.
+The memory review and profile renewal reads of one host share one ssh login
+(`scripts/shared_ssh.py`); when it cannot be opened, each logs in by itself. The
+provider check keeps its own.
 It retains the same ID, initial issue time and open state, so the receiver sees
 fresh evidence and the core creates no second open notification. Verified recovery
 resolves the same incident. An unreadable probe remains an observation problem.

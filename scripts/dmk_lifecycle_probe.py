@@ -434,13 +434,14 @@ def main():
     # The observer chooses the same installed transport and inventory as SysOps.
     sys.path.insert(0, str(args.transport_module))
     from preventive_sysops import target_command, validate
+    from shared_ssh import shared
 
     config = json.loads(args.inventory.read_text())
     validate(config)
     target, = [t for t in config['targets'] if t['id'] == args.target]
     process = subprocess.run(
-        target_command(target, ['/usr/bin/python3', '-I', '-B', '-', args.scope,
-                                *([args.conversation_db] if args.conversation_db else [])]),
+        shared(target_command(target, ['/usr/bin/python3', '-I', '-B', '-', args.scope,
+                                *([args.conversation_db] if args.conversation_db else [])])),
         input=CHECK, capture_output=True, text=True, timeout=8, check=True,
     )
     if len(process.stdout) > 4096:
