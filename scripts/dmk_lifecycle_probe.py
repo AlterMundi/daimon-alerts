@@ -290,7 +290,7 @@ def paired_review():
         return ('dmk_review_incomplete' if job.get('Result') != 'success'
                 else 'dmk_review_unconfirmed')
     stamp = status.get('updated_ns')
-    if (status.get('schema') != 'hmk.worker-status/v1' or status.get('owner') != 'paired-sleep'
+    if (status.get('schema') != 'dmk.worker-status/v1' or status.get('owner') != 'paired-sleep'
             or type(stamp) is not int):
         return 'observation_unreadable'
     fresh = stamp / 1e9 >= started and -60 <= time.time() - stamp / 1e9 <= 90000
@@ -331,11 +331,11 @@ def this_cycle(timer, job, stamp, sleep):
 
 
 def classify():
-    timer = properties('hmk-memory-worker.timer', 'LoadState', 'ActiveState', 'Triggers',
+    timer = properties('dmk-memory-worker.timer', 'LoadState', 'ActiveState', 'Triggers',
                        'LastTriggerUSec')
-    if not active_timer(timer, 'hmk-memory-worker.service'):
+    if not active_timer(timer, 'dmk-memory-worker.service'):
         return paired_review()
-    job = properties('hmk-memory-worker.service', 'LoadState', 'ExecStart',
+    job = properties('dmk-memory-worker.service', 'LoadState', 'ExecStart',
                      'ActiveState', 'ExecMainStartTimestamp')
     if job.get('LoadState') != 'loaded':
         return 'dmk_review_not_scheduled'
@@ -346,7 +346,7 @@ def classify():
     except FileNotFoundError:
         return 'dmk_review_unconfirmed'
     stamp = status['updated_ns']
-    if status['schema'] != 'hmk.worker-status/v1' or type(stamp) is not int:
+    if status['schema'] != 'dmk.worker-status/v1' or type(stamp) is not int:
         raise ValueError('unexpected worker receipt')
     if not -60 <= time.time() - stamp / 1e9 <= 90000:
         return 'dmk_review_unconfirmed'

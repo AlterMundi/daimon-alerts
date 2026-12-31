@@ -9,7 +9,7 @@ Published consumer contract and executable fictional runtime:
 - `tests/http_contract.py` (five real process/HTTP tests; all responses checked
   against schema; two SQLite consumers, 32 claims, one dispatch authorization)
 
-This contract can be consumed before production HMK or Alerts installation.
+This contract can be consumed before production DMK or Alerts installation.
 No real Telegram delivery or adoption is claimed. Processing, acknowledgment,
 service acceptance and delivery remain independent. Repeated/ambiguous claims
 never grant another send. Core work: https://github.com/AlterMundi/daimon-alerts/issues/1

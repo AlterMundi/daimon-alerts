@@ -22,7 +22,7 @@ CRITICAL = dict(used_percent=95, available_gib=4, inode_percent=20)
 
 def config(directory, base='http://127.0.0.1:1'):
     return dict(base_url=base, token_file=str(directory/'token'), state_dir=str(directory/'monitor'),
-                producer_id='fictional-hmk', observer_id='fictional-storage-observer',
+                producer_id='fictional-dmk', observer_id='fictional-storage-observer',
                 receiving_scope='fictional-human', thresholds=POLICY,
                 targets=[dict(id='root', path='/', resource_ref='fictional-host')])
 

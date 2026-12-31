@@ -1,4 +1,4 @@
-"""Explicit fictional HMK credit failure/recovery using existing producer APIs.
+"""Explicit fictional DMK credit failure/recovery using existing producer APIs.
 
 Never selects a live memory binding or provider credential. No network/model calls.
 The real receiving path is qualified separately by Telecodex's owning adapter.
@@ -15,12 +15,12 @@ import time
 
 def main():
     os.umask(0o077)
-    parser=argparse.ArgumentParser(); parser.add_argument('operation',choices=['failure','recover','status']); parser.add_argument('--hmk-source',type=Path,required=True); parser.add_argument('--state-dir',type=Path,required=True); args=parser.parse_args()
+    parser=argparse.ArgumentParser(); parser.add_argument('operation',choices=['failure','recover','status']); parser.add_argument('--dmk-source',type=Path,required=True); parser.add_argument('--state-dir',type=Path,required=True); args=parser.parse_args()
     state=args.state_dir.resolve(); state.mkdir(parents=True,exist_ok=True,mode=0o700)
     if state.is_symlink() or state.stat().st_mode&0o077: raise ValueError('private qualification directory required')
     canonical=state/'fictional-corpus'; canonical.mkdir(mode=0o700,exist_ok=True)
-    os.environ['HMK_AGENT_MEMORY_BASE']=str(canonical); os.environ['HMK_DB_PATH']=str(canonical/'library.sqlite')
-    scripts=args.hmk_source.resolve()/'scripts';sys.path.insert(0,str(scripts))
+    os.environ['DMK_AGENT_MEMORY_BASE']=str(canonical); os.environ['DMK_DB_PATH']=str(canonical/'library.sqlite')
+    scripts=args.dmk_source.resolve()/'scripts';sys.path.insert(0,str(scripts))
     spec=importlib.util.spec_from_file_location('qualified_fictional_memory',scripts/'memoryctl.py')
     memory=importlib.util.module_from_spec(spec); spec.loader.exec_module(memory); memory.init_db()
     from capture_inbox import Inbox
@@ -33,7 +33,7 @@ def main():
     def missing_credit(*_): raise ProviderProblem('fictional-provider','fictional-credit-request',{'code':'payment_required','http_status':402})
     def restored(request,_):
         sources=json.loads(request['messages'][1]['content'])['sources']
-        return {'selection':dict(outcome='applied',reason='Fictional qualification event',records=[dict(key='jo',operation='add',shelf='episodes',title='Fictional Jo',source_ids=[sources[0]['id']])],links=[]),'dispatch':{'model':'fictional','calls':1}}
+        return {'selection':dict(outcome='applied',reason='Fictional qualification event',records=[dict(key='jo',operation='add',shelf='episodes',kind='milestone',why_durable='Fictional qualification record',title='Fictional Jo',source_ids=[sources[0]['id']])],links=[]),'dispatch':{'model':'fictional','calls':1}}
     result=None
     if args.operation=='recover':
         # Explicitly repair this driver's own invalid fictional title, retaining
@@ -70,10 +70,10 @@ def main():
     # A finite producer receipt, explicitly not a heartbeat or live worker proof.
     opened=[r for r in status['alerts'] if r['state']=='open']
     capture=dict(state='idle') if status['healthy'] else dict(state='pending',alert_id=str(opened[0].get('alert_id') or opened[0].get('id')))
-    worker=dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending' if not status['healthy'] else 'idle',
+    worker=dict(schema='dmk.worker-status/v1',updated_ns=time.time_ns(),state='pending' if not status['healthy'] else 'idle',
                 phases={'capture':capture})  # a finished run always reports its phases
     (state/'worker-status.json').write_text(json.dumps(worker))
-    receipt=dict(schema='daimon-alerts.fictional-hmk-qualification/v1',operation=args.operation,processing_result=result.get('state') if result else None,source_preserved=source==raw,source_sha256=hashlib.sha256(source).hexdigest(),chapters=chapters,open_incidents=sum(row['state']=='open' for row in status['alerts']),producer_notice_states=[row['delivery'] for row in status['alerts']],real_provider_used=False)
+    receipt=dict(schema='daimon-alerts.fictional-dmk-qualification/v1',operation=args.operation,processing_result=result.get('state') if result else None,source_preserved=source==raw,source_sha256=hashlib.sha256(source).hexdigest(),chapters=chapters,open_incidents=sum(row['state']=='open' for row in status['alerts']),producer_notice_states=[row['delivery'] for row in status['alerts']],real_provider_used=False)
     encoded=json.dumps(receipt,indent=2)+'\n'
     (state/f'{args.operation}-receipt.json').write_text(encoded)
     (state/f'{args.operation}-receipt-{time.time_ns()}.json').write_text(encoded)

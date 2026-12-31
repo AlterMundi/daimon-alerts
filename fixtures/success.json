@@ -1,6 +1,6 @@
 {
   "schema": "daimon-alerts/v1",
-  "producer_id": "fictional-hmk",
+  "producer_id": "fictional-dmk",
   "incident_id": "credit-failure-001",
   "revision": 1,
   "accepted_at": 1791880001,

@@ -60,7 +60,7 @@ update times, processing state and `work_preserved`. Summary (1–280 chars), ac
 (1–500 chars) are plain text with no control characters. They are never commands.
 Resource reference is an opaque catalog identifier, never a private path/endpoint.
 Problem codes are a closed allowlist including provider, worker and observation
-failures. No HMK source rows, raw provider responses, session history or credentials.
+failures. No DMK source rows, raw provider responses, session history or credentials.
 Session association is deliberately absent until a receiver can verify it.
 
 Source times cannot be in the future (60-second clock allowance); updated time
@@ -112,7 +112,7 @@ Status reports service time, observer records and freshness. No observer means
 source state and source time, distinguishing stale/unreadable source from stale
 observer. An unavailable service cannot certify itself: independent receiving
 supervision must detect connection failure. Production observation uses the safe
-HMK boundary and never dispatches source work. Observation ingress is operator
+DMK boundary and never dispatches source work. Observation ingress is operator
 only and documented separately; it is not a browser operation.
 
 Operator lifecycle extension: `POST /v1/observers/{observer_id}/retire` accepts

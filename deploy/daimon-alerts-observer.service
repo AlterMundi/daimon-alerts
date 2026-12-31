@@ -1,5 +1,5 @@
 [Unit]
-Description=Independent safe HMK incident and worker observer
+Description=Independent safe DMK incident and worker observer
 After=network.target
 
 [Service]

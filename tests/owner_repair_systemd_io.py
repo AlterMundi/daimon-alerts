@@ -58,7 +58,7 @@ class SystemdRecovery(unittest.TestCase):
                           'ready=Path(' + repr(str(ready)) + ').exists())))')
                 target = dict(id='matrix-fixture', resource_ref='fixture-resource', kind='unit',
                               scope='user', unit=unit, receiving_command=['/usr/bin/python3', '-c', reader])
-                cfg = dict(producer_id='fictional-hmk', observer_id='fixture-observer',
+                cfg = dict(producer_id='fictional-dmk', observer_id='fixture-observer',
                            receiving_scope='fictional-human', base_url='http://' + config['listen'],
                            token_file=str(token_path), state_dir=str(directory / 'producer'), targets=[target])
                 monitor = Monitor(cfg)
@@ -91,7 +91,7 @@ class SystemdRecovery(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout.decode())
                 receipt = json.loads(result.stdout)
                 self.assertEqual(receipt['resolution_revision'], 2)
-                live = client.call('GET', '/v1/incidents/fictional-hmk/' + original['incident_id'])
+                live = client.call('GET', '/v1/incidents/fictional-dmk/' + original['incident_id'])
                 self.assertEqual(live['projection']['processing_state'], 'resolved')
                 self.assertEqual(live['projection']['revision'], 2)
                 self.assertTrue(ready.is_file())

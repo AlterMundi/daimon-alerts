@@ -28,6 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: python tests/retired_name.py
       - run: python -m pip install -r tests/requirements.txt
       - if: steps.scope.outputs.runtime_only != 'true'
         run: cargo fmt --check
@@ -72,34 +73,22 @@ jobs:
       - if: steps.scope.outputs.runtime_only != 'true'
         uses: actions/checkout@v4
         with:
-          repository: nicoechaniz/hermes-memory-kit
-          ref: 54784326ae2091a7d427b64b029274115dc2f041
-          path: .hmk-source
+          repository: AlterMundi/daimon-memory-kit
+          ref: 9cb244afc450dd92ae5338c9fb3a37840861b6a9
+          path: .dmk-source
       - if: steps.scope.outputs.runtime_only != 'true'
         run: python tests/qualification_io.py
         env:
-          ALERTS_TEST_HMK_SOURCE: .hmk-source
+          ALERTS_TEST_DMK_SOURCE: .dmk-source
       - if: steps.scope.outputs.runtime_only != 'true'
         run: python tests/observer_io.py
         env:
-          ALERTS_TEST_HMK_SOURCE: .hmk-source
-      - if: steps.scope.outputs.runtime_only != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: nicoechaniz/hermes-memory-kit
-          ref: 103a5a0f5b90fc0d794a9909c2db00f0ce282de6
-          path: .hmk-runtime
+          ALERTS_TEST_DMK_SOURCE: .dmk-source
       - if: steps.scope.outputs.runtime_only != 'true'
         run: python tests/worker_qualification_io.py
         env:
-          ALERTS_TEST_HMK_SOURCE: .hmk-runtime
-      - if: steps.scope.outputs.runtime_only != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AlterMundi/daimon-memory-kit
-          ref: a2d733e505858d07a7de5435012d22d3f8eccd91
-          path: .dmk-capture
+          ALERTS_TEST_DMK_SOURCE: .dmk-source
       - if: steps.scope.outputs.runtime_only != 'true'
         run: python tests/capture_supervision_io.py
         env:
-          ALERTS_TEST_HMK_SOURCE: .dmk-capture
+          ALERTS_TEST_DMK_SOURCE: .dmk-source
