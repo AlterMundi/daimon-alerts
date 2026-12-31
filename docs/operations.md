@@ -301,11 +301,10 @@ verified core executable and records its tag, commit and SHA256 under
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
 switch; a failed check restores the previous release and checks it there too.
-`release.json` records the `database_version` the core reads. Between cores that
-read different versions, `select` and `rollback` need `--service-config
-PRIVATE_CONFIG`, and neither goes back to a core that cannot read the live
-database: after a failed check `select` then stays on the new release and records
-`kept_forward`, to be repaired with a newer one. `rollback` swaps back,
+Every release records its `database_version`. None is selected below the highest
+one already selected, by `select`, `rollback` or a failed check: the new release
+then stays, `history.jsonl` says `kept_forward`, and it is repaired with a newer
+one. A release without a core never replaces one that has it. `rollback` swaps back,
 `gc` keeps only current and previous (their release.json stays in `retired/`),
 `status` reports the tags and whether their files still match. Units and
 observer targets name paths under `current/`, so a release switch never changes
@@ -322,8 +321,9 @@ the unit in the same step.
 
 Code rollback selects the previous pinned release and restarts only Alerts and/or
 its observer. Never restore old state merely to roll software back. Migration
-v1 is transactional; a future unsupported version refuses startup. Take an online
-verified snapshot before future migrations.
+v1 is transactional; a future unsupported version refuses startup. An online
+verified snapshot taken before a migration serves only against loss of the data,
+never to return to an earlier release; delete it once the service is confirmed.
 
 Migration 2 (contract revision 1.1) runs transactionally on the first start of a
 1.1 core: it rebuilds the deliveries table so its state constraint admits
@@ -331,7 +331,8 @@ Migration 2 (contract revision 1.1) runs transactionally on the first start of a
 mark, and sets `user_version` 2. No receipt is rewritten or backfilled. The core
 takes its listening address first, so a start that cannot serve does not migrate.
 A pre-1.1 core refuses `user_version` 2, so once migrated the service is repaired
-forward, not rolled back. Do not restore a copy taken before the migration once
+forward, not rolled back. Limit: a new core that fails before it migrates, for a
+reason other than its address, also leaves Alerts down until that repair. Do not restore a copy taken before the migration once
 the service has run: it forgets the later claims and receipts, and those notices
 would be allowed out again. Preserve observer projection revision
 state and receipt/reconciliation evidence on software rollback.

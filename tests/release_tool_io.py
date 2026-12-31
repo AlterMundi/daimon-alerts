@@ -1,7 +1,6 @@
-import contextlib
 import json
+import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,7 +34,8 @@ class Releases(unittest.TestCase):
 
     def tearDown(self):
         for p in self.releases.rglob('*'):
-            p.chmod(0o700)
+            if not p.is_symlink():
+                p.chmod(0o700)
         self.tmp.cleanup()
 
     def build(self, n):
@@ -87,6 +87,7 @@ class Releases(unittest.TestCase):
         self.assertEqual(calls, ['VERSION = 2\n', 'VERSION = 1\n'])
         last = json.loads((self.releases/'history.jsonl').read_text().splitlines()[-1])
         self.assertEqual(last['outcome'], 'rolled_back')
+        self.assertEqual([e['outcome'] for e in self.log()[-4:]], ['started', 'failed', 'started', 'rolled_back'])
 
     def test_core_from_reuses_a_verified_core_only_when_core_inputs_are_unchanged(self):
         self.build(1)
@@ -121,111 +122,133 @@ class Releases(unittest.TestCase):
                 '--branch', 'main', '--core-from', 'alerts-2026.12.07.1')
         self.assertFalse((self.releases/'alerts-2026.12.07.3').exists())
 
-    def cores(self, old=None, new=2):
-        """Two releases with a fictional core; the first one is current."""
-        self.build(1); self.build(2)
-        for n, reads in ((1, old), (2, new)):
-            root = self.releases/f'alerts-2026.12.07.{n}'
-            root.chmod(0o700); (root/'release.json').chmod(0o600)
+    def log(self):
+        return [json.loads(line) for line in (self.releases/'history.jsonl').read_text().splitlines()]
+
+    def shape(self, n, core=True, version=None):
+        """Build release n and give it a fictional core and a database version."""
+        self.build(n)
+        root = self.releases/f'alerts-2026.12.07.{n}'
+        root.chmod(0o700); (root/'release.json').chmod(0o600)
+        meta = json.loads((root/'release.json').read_text())
+        meta.pop('database_version')
+        if version:
+            meta['database_version'] = version
+        if core:
             (root/'daimon-alerts').write_bytes(b'fictional core\n')
-            meta = json.loads((root/'release.json').read_text())
             meta['files']['daimon-alerts'] = alerts_release.digest(root/'daimon-alerts')
-            if reads:
-                meta['database_version'] = reads
-            (root/'release.json').write_text(json.dumps(meta))
-        run('--releases', self.releases, 'select', 'alerts-2026.12.07.1')
-        self.database = Path(self.tmp.name)/'state #1.sqlite'
-        self.version(1)
-        self.config = Path(self.tmp.name)/'service.json'
-        self.config.write_text(json.dumps(dict(database=str(self.database))))
+        (root/'release.json').write_text(json.dumps(meta))
 
-    def version(self, to=None):
-        with contextlib.closing(sqlite3.connect(self.database)) as con:
-            if to:
-                con.execute(f'PRAGMA user_version={to}')
-            return con.execute('PRAGMA user_version').fetchone()[0]
+    def go(self, *action, unit=lambda *_: (True, {}), fails=True):
+        """Run a switch with one check; return what it said and its last record."""
+        with patch('alerts_release.unit_run', side_effect=unit):
+            if not fails:
+                return run('--releases', self.releases, *action, '--check-unit', 'core.service')
+            with self.assertRaises(SystemExit) as end:
+                run('--releases', self.releases, *action, '--check-unit', 'core.service')
+        try:
+            return str(end.exception), self.log()[-1]
+        except (OSError, ValueError):
+            return str(end.exception), None
 
-    def switch(self, action, unit, config=True):
-        """Run a switch that must fail; return what it said and the last record."""
-        args = ['--releases', self.releases, *action, '--check-unit', 'core.service']
-        with patch('alerts_release.unit_run', side_effect=unit), self.assertRaises(SystemExit) as end:
-            run(*args, *(('--service-config', self.config) if config else ()))
-        return str(end.exception), json.loads((self.releases/'history.jsonl').read_text().splitlines()[-1])
+    def pick(self, n, **kw):
+        return self.go('select', f'alerts-2026.12.07.{n}', **kw)
 
-    select_2 = ('select', 'alerts-2026.12.07.2')
-
-    def test_a_core_that_migrated_before_failing_is_never_replaced_by_an_older_one(self):
-        self.cores()
-        def unit(name, timeout):
-            self.assertEqual(self.current(), 'VERSION = 2\n')
-            self.version(2)
-            return False, {}
-        said, last = self.switch(self.select_2, unit)
-        self.assertIn('repair forward', said)
-        self.assertEqual((last['outcome'], self.current(), self.version()), ('kept_forward', 'VERSION = 2\n', 2))
-
-    def test_a_migration_seen_only_after_going_back_returns_to_the_newer_core(self):
-        self.cores()
+    def test_a_failed_release_with_a_newer_database_is_kept_and_checked_once(self):
+        self.shape(1); self.shape(2, version=2)
+        self.pick(1, fails=False)
         seen = []
-        def unit(name, timeout):
-            seen.append(self.current())
-            if len(seen) == 2:
-                self.version(2)
-            return False, {}
-        _, last = self.switch(self.select_2, unit)
-        self.assertEqual(seen, ['VERSION = 2\n', 'VERSION = 1\n', 'VERSION = 2\n'])
-        self.assertEqual((last['outcome'], self.current()), ('kept_forward', 'VERSION = 2\n'))
+        said, last = self.pick(2, unit=lambda *_: (seen.append(self.current()), (False, {}))[1])
+        self.assertIn('repair forward', said)
+        self.assertEqual((last['outcome'], self.current(), seen), ('kept_forward', 'VERSION = 2\n', ['VERSION = 2\n']))
 
-    def test_going_back_is_reported_only_when_the_older_core_serves(self):
-        self.cores()
-        said, last = self.switch(self.select_2, lambda *_: (self.current() == 'VERSION = 1\n', {}))
-        self.assertEqual((last['outcome'], self.current()), ('rolled_back', 'VERSION = 1\n'))
-        said, last = self.switch(self.select_2, lambda *_: (False, {}))
+    def test_no_road_leads_below_the_highest_database_version_selected(self):
+        self.shape(1); self.shape(2, version=2); self.shape(3, core=False, version=2)
+        self.pick(1, fails=False); self.pick(2, fails=False)
+        before = self.log()
+        for action in (('rollback',), ('select', 'alerts-2026.12.07.1')):
+            said, _ = self.go(*action)
+            self.assertIn('repair forward', said)
+        # Nor through a release without a core, or once the current one is damaged or gone.
+        self.assertIn('--core-from', self.pick(3)[0])
+        root = self.releases/'alerts-2026.12.07.2'
+        (root/'release.json').write_text('{')
+        self.assertIn('repair forward', self.pick(1)[0])
+        root.rename(self.releases/'gone')
+        self.assertIn('repair forward', self.pick(1)[0])
+        self.assertIn('--core-from', self.pick(3)[0])
+        self.assertEqual(self.log(), before)
+        # A selection cut short counts too.
+        with open(self.releases/'history.jsonl', 'a') as f:
+            f.write('{"action": "sel')
+        self.assertIn('cannot be read', self.pick(1)[0])
+
+    def test_an_unknown_current_release_is_not_a_first_installation(self):
+        self.shape(1); self.shape(2, version=2)
+        self.pick(2, fails=False)
+        (self.releases/'history.jsonl').unlink()
+        self.assertIn('repair forward', self.pick(1)[0])
+        (self.releases/'alerts-2026.12.07.2'/'release.json').write_text('{')
+        self.assertIn('not known', self.pick(1)[0])
+
+    def test_an_interrupted_switch_leaves_its_record(self):
+        self.shape(1); self.shape(2, version=2)
+        self.pick(1, fails=False)
+        def cut(*_):
+            raise KeyboardInterrupt
+        with patch('alerts_release.unit_run', side_effect=cut), self.assertRaises(KeyboardInterrupt):
+            run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'core.service')
+        self.assertEqual([(e['outcome'], e['database_version']) for e in self.log()[-2:]],
+                         [('started', 2), ('interrupted', 2)])
+
+    def test_a_way_back_that_fails_is_never_announced_as_serving(self):
+        self.shape(1); self.shape(2)
+        self.pick(1, fails=False)
+        said, last = self.pick(2, unit=lambda *_: (False, {}))
         self.assertIn('failed there too', said)
-        self.assertEqual(last['outcome'], 'rollback_failed')
-
-    def test_rollback_refuses_an_older_core_and_never_announces_a_failed_one(self):
-        self.cores()
-        ok = lambda *_: (True, {})
-        with patch('alerts_release.unit_run', side_effect=ok):
-            run('--releases', self.releases, *self.select_2, '--service-config', self.config)
-        self.version(2)
-        said, last = self.switch(('rollback',), ok)
-        self.assertIn('nothing was changed', said)
-        self.assertEqual((last['action'], self.current()), ('select', 'VERSION = 2\n'))
-        said, _ = self.switch(('rollback',), ok, config=False)
-        self.assertIn('--service-config', said)
-        self.version(1)
-        said, last = self.switch(('rollback',), lambda *_: (False, {}))
         self.assertEqual((last['outcome'], self.current()), ('failed', 'VERSION = 1\n'))
+        self.pick(2, fails=False)
+        said, last = self.go('rollback', unit=lambda *_: (False, {}))
+        self.assertEqual((last['action'], last['outcome']), ('rollback', 'failed'))
 
-    def test_a_switch_between_database_versions_needs_the_service(self):
-        self.cores()
-        said, last = self.switch(self.select_2, lambda *_: (True, {}), config=False)
-        self.assertIn('--service-config', said)
-        self.assertEqual(self.current(), 'VERSION = 1\n')
-        self.database.unlink()
-        said, _ = self.switch(self.select_2, lambda *_: (True, {}))
-        self.assertIn('cannot read', said)
-        self.assertEqual(self.current(), 'VERSION = 1\n')
+    def systemctl(self, body):
+        """Answer unit_run from a fictional systemctl with a state directory."""
+        d = Path(self.tmp.name)/'bin'
+        d.mkdir(exist_ok=True)
+        (d/'id').write_text('old\n'); (d/'n').write_text('0\n')
+        (d/'systemctl').write_text('#!/bin/bash\nd=$(dirname "$0"); shift\n' + body)
+        (d/'systemctl').chmod(0o700)
+        with patch.dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'), patch('alerts_release.time.sleep'), \
+                patch('alerts_release.time.monotonic', side_effect=iter(range(0, 1000, 7))):
+            return alerts_release.unit_run('fictional.service', 1)
 
-    def test_a_release_records_the_newest_database_version_of_its_tag(self):
+    def test_only_a_run_that_began_here_counts(self):
+        show = 'if [ $1 = show ]; then echo Type={}; echo ActiveState=active; echo Result=success; ' \
+               'echo ExecMainStatus=0; echo InvocationID=$(cat $d/id); exit; fi\n'
+        finite, service = show.format('oneshot'), show.format('simple')
+        fresh = 'n=$(($(cat $d/n)+1)); echo $n >$d/n; echo run$n >$d/id\n'
+        self.assertTrue(self.systemctl(finite + fresh)[0])
+        self.assertTrue(self.systemctl(service + fresh)[0])
+        # A failed start, or one that ran nothing, with the success an earlier run left.
+        for body in (finite + 'exit 1\n', finite + fresh + 'exit 1\n', finite, service + 'exit 1\n'):
+            ok, props = self.systemctl(body)
+            self.assertFalse(ok); self.assertIn('error', props)
+        # The first start only joined a run already going; the second is its own.
+        self.assertTrue(self.systemctl(finite + 'if [ ! -e $d/joined ]; then touch $d/joined; exit; fi\n' + fresh)[0])
+        # The service was started again by itself between two looks.
+        self.assertFalse(self.systemctl(fresh + service)[0])
+        self.assertEqual(self.systemctl('exec sleep 5\n'), (False, {'error': 'TimeoutExpired'}))
+        self.assertEqual(self.systemctl('exit 1\n'), (False, {'error': 'CalledProcessError'}))
+
+    def test_a_release_carries_the_newest_database_version_of_its_tag(self):
         (self.repo/'schemas').mkdir()
         for n in ('001.sql', '012.sql', 'contract-v99.json'):
             (self.repo/'schemas'/n).write_text('x')
-        (self.repo/'Cargo.toml').write_text('')
         self.git('add', '-A'); self.git('commit', '-q', '-m', 'db'); self.git('tag', 'alerts-2026.12.07.5')
-        real = subprocess.run
-        def cargo(cmd, **kw):
-            if cmd[0] != 'cargo':
-                return real(cmd, **kw)
-            out = Path(kw['env']['CARGO_TARGET_DIR'])/'release'
-            out.mkdir(parents=True); (out/'daimon-alerts').write_bytes(b'core')
-        with patch('alerts_release.subprocess.run', side_effect=cargo):
-            run('--releases', self.releases, 'build', 'alerts-2026.12.07.5', '--repo', self.repo,
-                '--branch', 'main', '--cargo')
-        meta = json.loads((self.releases/'alerts-2026.12.07.5'/'release.json').read_text())
-        self.assertEqual(meta['database_version'], 12)
+        self.build(1); self.build(5)
+        numbers = [json.loads((self.releases/f'alerts-2026.12.07.{n}'/'release.json').read_text())['database_version']
+                   for n in (1, 5)]
+        self.assertEqual(numbers, [1, 12])
 
 
 if __name__ == '__main__':
