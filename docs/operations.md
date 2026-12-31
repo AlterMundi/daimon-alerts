@@ -300,11 +300,11 @@ verified core executable and records its tag, commit and SHA256 under
 `core_from`, so a script-only release needs no new Rust build. Then
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
-switch; a failed check restores the previous release and checks it there too.
-Every release records its `database_version`. None is selected below the highest
-one already selected, by `select`, `rollback` or a failed check: the new release
-then stays, `history.jsonl` says `kept_forward`, and it is repaired with a newer
-one. A release without a core never replaces one that has it. `rollback` swaps back,
+switch, and counts only when that new run succeeded. Selection only goes forward:
+when a check fails the new release stays selected, `history.jsonl` says `failed`,
+and the repair is a newer release. None is selected after a newer tag, below the
+highest `database_version` already selected, or without a core over one that has
+it. There is no `rollback`: to return to earlier code, tag it as a new release.
 `gc` keeps only current and previous (their release.json stays in `retired/`),
 `status` reports the tags and whether their files still match. Units and
 observer targets name paths under `current/`, so a release switch never changes
@@ -319,8 +319,8 @@ published, and the retained `code_only` relocation receipt lets a lost reply be
 resumed. Stop the observer's timer while switching and select the new config in
 the unit in the same step.
 
-Code rollback selects the previous pinned release and restarts only Alerts and/or
-its observer. Never restore old state merely to roll software back. Migration
+To return to earlier code, tag it on main as a new release and select that.
+Never restore old state merely to return to earlier software. Migration
 v1 is transactional; a future unsupported version refuses startup. An online
 verified snapshot taken before a migration serves only against loss of the data,
 never to return to an earlier release; delete it once the service is confirmed.

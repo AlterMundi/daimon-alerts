@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, select and roll back immutable daimon-alerts releases from main tags.
+"""Build and select immutable daimon-alerts releases from main tags.
 
 A release is `<releases>/<tag>/` with the tag's `scripts/` (and optionally the
 core executable built from the same tag), plus `release.json` naming the tag,
@@ -8,11 +8,10 @@ Observers and units name paths under `current/`, so selecting a release never
 changes an observer binding. Release directories are never edited in place:
 a fix is a new tag on main, built and selected with this tool.
 
-A core migrates its database on start and an older core cannot read it. Every
-release carries the number of its database version, and none is ever selected
-below the highest number already selected here: a fault is repaired forward.
-The rule compares written numbers; it never looks at the live database, which
-another process may be migrating meanwhile.
+Selection only goes forward: no release is selected after a newer tag, nor
+below the highest database version already selected, because a core migrates its
+database on start and an older one cannot read it. A fault is repaired with a
+new release. These rules compare written values and never read the live database.
 """
 
 import argparse
@@ -82,6 +81,10 @@ def number(meta):
     return meta.get('database_version', 1)
 
 
+def order(tag):
+    return [int(part) for part in re.findall(r'\d+', tag)]
+
+
 def described(target):
     """The release.json of a directory, or None when it cannot be read."""
     try:
@@ -102,6 +105,9 @@ def refusal(releases, meta):
     serving = described(current) if current.is_symlink() else None
     if current.is_symlink() and not serving and not chosen:
         return 'the current release cannot be read and no selection is recorded, so its database version is not known'
+    newest = max([m['tag'] for m in chosen + ([serving] if serving else [])], key=order, default=meta['tag'])
+    if order(meta['tag']) < order(newest):
+        return f'{newest} was already selected and {meta["tag"]} is older; repair forward with a new release'
     highest = max([number(m) for m in chosen + ([serving] if serving else [])], default=0)
     if number(meta) < highest:
         return (f'{meta["tag"]} has database version {number(meta)} and version {highest} was already selected; '
@@ -200,69 +206,59 @@ def link(releases, name, target):
 
 
 def unit_run(unit, timeout):
-    """Run one finite unit (or check a long-running one) and return its result.
+    """Run one finite unit, or restart a long-running one, and say if it is well.
 
-    Only a run that began here counts, never the properties an earlier one left.
+    Called after the switch. Only a run that began after this call counts: it
+    has an invocation id other than the one seen first, and a finite unit must
+    also have ended, by its own exit with status 0.
     """
     def systemctl(*args, **kw):
         return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=timeout, **kw)
 
     def show():
-        out = systemctl('show', unit, '-p', 'Type', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainStatus',
-                        '-p', 'InvocationID', check=True).stdout
+        out = systemctl('show', unit, '-p', 'Type', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode',
+                        '-p', 'ExecMainStatus', '-p', 'InvocationID', check=True).stdout
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+    def fresh(props):
+        return props.get('InvocationID') and props['InvocationID'] != before.get('InvocationID')
 
     try:
         before = props = show()
         if before.get('Type') == 'oneshot':
-            # The first start may only join a run that was already going.
-            for _ in range(2):
-                code = systemctl('start', unit).returncode
+            starts, deadline = 0, time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if fresh(props) and props.get('ActiveState') in ('inactive', 'failed'):
+                    # ExecMainCode 1 is CLD_EXITED: the process ended by itself.
+                    return (props['ActiveState'], props.get('Result'), props.get('ExecMainCode'),
+                            props.get('ExecMainStatus')) == ('inactive', 'success', '1', '0'), props
+                if fresh(props):
+                    time.sleep(1)  # The new run is still going.
+                elif starts < 2:
+                    # The first start may only join a run that was already going.
+                    starts += 1
+                    code = systemctl('start', unit).returncode
+                    if code:
+                        return False, dict(show(), error=f'systemctl start exit {code}')
+                else:
+                    return False, dict(props, error='the unit did not run')
                 props = show()
-                if code:
-                    return False, dict(props, error=f'systemctl start exit {code}')
-                if props.get('InvocationID') != before.get('InvocationID'):
-                    return props.get('Result') == 'success' and props.get('ExecMainStatus') == '0', props
-            return False, dict(props, error='the unit did not run')
+            return False, dict(props, error='the unit did not end in time')
         code = systemctl('restart', unit).returncode
+        props = show()
         if code:
-            return False, dict(show(), error=f'systemctl restart exit {code}')
-        started = show().get('InvocationID')
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
+            return False, dict(props, error=f'systemctl restart exit {code}')
+        if not fresh(props):
+            return False, dict(props, error='the unit was not restarted')
+        started, deadline = props['InvocationID'], time.monotonic() + 20
+        while props.get('ActiveState') == 'active' and props.get('InvocationID') == started:
+            if time.monotonic() >= deadline:
+                return True, props
             time.sleep(2)
             props = show()
-            if props.get('ActiveState') != 'active' or props.get('InvocationID') != started:
-                return False, props
-        return True, props
+        return False, props
     except (subprocess.SubprocessError, OSError) as error:
         return False, dict(error=type(error).__name__)
-
-
-def switch(args, action, target, meta, previous=None, every=False):
-    """Move `current`, run the checks and return them with the units that failed.
-
-    What is about to be selected is recorded first, so the highest database
-    version survives an interruption. Without `every`, the first failure ends it.
-    """
-    entry = dict(action=action, tag=target.name, commit=meta['commit'], database_version=number(meta),
-                 core='daimon-alerts' in meta['files'], previous=previous.name if previous else None)
-    history(args.releases, outcome='started', **entry)
-    checks, failed = {}, []
-    try:
-        link(args.releases, 'current', target)
-        if previous:
-            link(args.releases, 'previous', previous)
-        for unit in args.check_unit:
-            ok, checks[unit] = unit_run(unit, args.timeout)
-            if not ok:
-                failed.append(unit)
-                if not every:
-                    break
-    except BaseException:
-        history(args.releases, outcome='interrupted', checks=checks, **entry)
-        raise
-    return entry, checks, failed
 
 
 def select(args):
@@ -275,37 +271,27 @@ def select(args):
             raise SystemExit(f'{args.tag} is already current')
         if why := refusal(args.releases, meta):
             raise SystemExit(f'{why}; nothing was changed')
-        before = described(prior) if prior else None
-        entry, checks, failed = switch(args, 'select', target, meta, prior if before else None)
-        if not failed:
-            history(args.releases, outcome='serving', checks=checks, **entry)
-            print(json.dumps(dict(serving=args.tag, previous=entry['previous'], checks=checks)))
-            return
-        why = refusal(args.releases, before) if before else 'there is no earlier release that can be read'
-        history(args.releases, outcome='kept_forward' if why else 'failed', failed=failed, checks=checks, **entry)
-        said = f'{failed[0]} failed on {args.tag}; '
-        if why:
-            raise SystemExit(f'{said}current stays on {args.tag}: {why}')
-        entry, checks, failed = switch(args, 'rollback', prior, before, every=True)
-        history(args.releases, outcome='failed' if failed else 'rolled_back', failed=failed, checks=checks, **entry)
-        raise SystemExit(f'{said}current restored to {prior.name}'
-                         + (f', but {", ".join(failed)} failed there too' if failed else ''))
-
-
-def rollback(args):
-    with locked(args.releases):
-        current, previous = args.releases / 'current', args.releases / 'previous'
-        if not previous.is_symlink():
-            raise SystemExit('no previous release to roll back to')
-        now, before = current.resolve(), previous.resolve()
-        meta = verify(before)
-        if why := refusal(args.releases, meta):
-            raise SystemExit(f'{why}; nothing was changed')
-        entry, checks, failed = switch(args, 'rollback', before, meta, now, every=True)
-        history(args.releases, outcome='failed' if failed else 'serving', failed=failed, checks=checks, **entry)
-        if failed:
-            raise SystemExit(f'current is {before.name}, but {", ".join(failed)} failed there')
-    print(json.dumps(dict(serving=before.name, previous=now.name)))
+        if prior and not described(prior):
+            prior = None
+        entry = dict(action='select', tag=args.tag, commit=meta['commit'], database_version=number(meta),
+                     core='daimon-alerts' in meta['files'], previous=prior.name if prior else None)
+        # Recorded first, so an interruption never hides what may have run.
+        history(args.releases, outcome='started', **entry)
+        outcome, checks = 'interrupted', {}
+        try:
+            link(args.releases, 'current', target)
+            if prior:
+                link(args.releases, 'previous', prior)
+            for unit in args.check_unit:
+                ok, checks[unit] = unit_run(unit, args.timeout)
+                if not ok:
+                    outcome = 'failed'
+                    raise SystemExit(f'{unit} failed on {args.tag}; current stays on {args.tag}: '
+                                     'repair forward with a new release')
+            outcome = 'serving'
+        finally:
+            history(args.releases, outcome=outcome, checks=checks, **entry)
+    print(json.dumps(dict(serving=args.tag, previous=entry['previous'], checks=checks)))
 
 
 def gc(args):
@@ -351,20 +337,18 @@ def main(argv=None):
     b.add_argument('--core-from', metavar='TAG',
                    help='reuse the verified core executable of a built release when no core input '
                         '(anything outside scripts/, tests/, docs/, deploy/, .github/) changed since its commit')
-    for name in ('select', 'rollback'):
-        s = sub.add_parser(name)
-        if name == 'select':
-            s.add_argument('tag')
-        s.add_argument('--check-unit', action='append', default=[],
-                       help='user unit run (oneshot) or restarted after the switch; a failure restores the previous release '
-                            'unless its database version is lower')
-        s.add_argument('--timeout', type=int, default=120)
+    s = sub.add_parser('select')
+    s.add_argument('tag')
+    s.add_argument('--check-unit', action='append', default=[],
+                   help='user unit run (oneshot) or restarted after the switch; if it fails the new release stays '
+                        'selected, to be repaired with a newer one')
+    s.add_argument('--timeout', type=int, default=120)
     sub.add_parser('gc')
     sub.add_parser('status')
     args = parser.parse_args(argv)
     os.umask(0o077)
     args.releases = args.releases.absolute()
-    {'build': build, 'select': select, 'rollback': rollback, 'gc': gc, 'status': status}[args.action](args)
+    {'build': build, 'select': select, 'gc': gc, 'status': status}[args.action](args)
     return 0
 
 

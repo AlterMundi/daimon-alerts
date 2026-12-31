@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -44,7 +43,7 @@ class Releases(unittest.TestCase):
     def current(self):
         return (self.releases/'current'/'scripts'/'service_monitor.py').read_text()
 
-    def test_build_select_rollback_and_gc_keep_current_and_previous(self):
+    def test_build_select_and_gc_keep_current_and_previous(self):
         for n in (1, 2, 3):
             self.build(n)
             run('--releases', self.releases, 'select', f'alerts-2026.12.07.{n}')
@@ -55,9 +54,6 @@ class Releases(unittest.TestCase):
         run('--releases', self.releases, 'gc')
         self.assertFalse((self.releases/'alerts-2026.12.07.1').exists())
         self.assertTrue((self.releases/'retired'/'alerts-2026.12.07.1.release.json').exists())
-        run('--releases', self.releases, 'rollback')
-        self.assertEqual(self.current(), 'VERSION = 2\n')
-        self.assertEqual((self.releases/'previous').resolve().name, 'alerts-2026.12.07.3')
 
     def test_only_main_tags_and_immutable_releases(self):
         with self.assertRaises(SystemExit):
@@ -72,22 +68,6 @@ class Releases(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run('--releases', self.releases, 'select', 'alerts-2026.12.07.1')
         self.assertFalse((self.releases/'current').exists())
-
-    def test_failed_unit_check_restores_the_previous_release(self):
-        self.build(1); self.build(2)
-        run('--releases', self.releases, 'select', 'alerts-2026.12.07.1')
-        calls = []
-        def unit(name, timeout):
-            calls.append(self.current())
-            return (self.current() == 'VERSION = 1\n'), {'Result': 'exit-code'}
-        with patch('alerts_release.unit_run', side_effect=unit):
-            with self.assertRaises(SystemExit):
-                run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'monitor.service')
-        self.assertEqual(self.current(), 'VERSION = 1\n')
-        self.assertEqual(calls, ['VERSION = 2\n', 'VERSION = 1\n'])
-        last = json.loads((self.releases/'history.jsonl').read_text().splitlines()[-1])
-        self.assertEqual(last['outcome'], 'rolled_back')
-        self.assertEqual([e['outcome'] for e in self.log()[-4:]], ['started', 'failed', 'started', 'rolled_back'])
 
     def test_core_from_reuses_a_verified_core_only_when_core_inputs_are_unchanged(self):
         self.build(1)
@@ -154,40 +134,50 @@ class Releases(unittest.TestCase):
     def pick(self, n, **kw):
         return self.go('select', f'alerts-2026.12.07.{n}', **kw)
 
-    def test_a_failed_release_with_a_newer_database_is_kept_and_checked_once(self):
-        self.shape(1); self.shape(2, version=2)
+    def test_a_failed_release_stays_and_the_rest_is_not_run(self):
+        self.shape(1); self.shape(2); self.shape(3)
         self.pick(1, fails=False)
         seen = []
         said, last = self.pick(2, unit=lambda *_: (seen.append(self.current()), (False, {}))[1])
         self.assertIn('repair forward', said)
-        self.assertEqual((last['outcome'], self.current(), seen), ('kept_forward', 'VERSION = 2\n', ['VERSION = 2\n']))
+        self.assertEqual((last['outcome'], self.current(), seen), ('failed', 'VERSION = 2\n', ['VERSION = 2\n']))
+        self.pick(3, fails=False)
+        self.assertEqual([e['outcome'] for e in self.log()[-4:]], ['started', 'failed', 'started', 'serving'])
 
-    def test_no_road_leads_below_the_highest_database_version_selected(self):
-        self.shape(1); self.shape(2, version=2); self.shape(3, core=False, version=2)
-        self.pick(1, fails=False); self.pick(2, fails=False)
+    def test_selection_never_goes_back(self):
+        self.shape(1); self.shape(2, version=2); self.shape(3, version=2)
+        self.pick(2, fails=False)
         before = self.log()
-        for action in (('rollback',), ('select', 'alerts-2026.12.07.1')):
-            said, _ = self.go(*action)
-            self.assertIn('repair forward', said)
-        # Nor through a release without a core, or once the current one is damaged or gone.
-        self.assertIn('--core-from', self.pick(3)[0])
+        self.assertIn('is older', self.pick(1)[0])
+        with self.assertRaises(SystemExit):
+            run('--releases', self.releases, 'rollback')
+        # Nor once the current release is damaged or gone.
         root = self.releases/'alerts-2026.12.07.2'
         (root/'release.json').write_text('{')
-        self.assertIn('repair forward', self.pick(1)[0])
+        self.assertIn('is older', self.pick(1)[0])
         root.rename(self.releases/'gone')
-        self.assertIn('repair forward', self.pick(1)[0])
-        self.assertIn('--core-from', self.pick(3)[0])
+        self.assertIn('is older', self.pick(1)[0])
         self.assertEqual(self.log(), before)
-        # A selection cut short counts too.
+        self.pick(3, fails=False)
         with open(self.releases/'history.jsonl', 'a') as f:
             f.write('{"action": "sel')
         self.assertIn('cannot be read', self.pick(1)[0])
 
+    def test_a_newer_tag_with_an_older_database_or_no_core_is_refused(self):
+        self.shape(1, version=2); self.shape(2); self.shape(3, core=False, version=2)
+        self.pick(1, fails=False)
+        self.assertIn('database version', self.pick(2)[0])
+        self.assertIn('--core-from', self.pick(3)[0])
+        self.assertEqual(self.current(), 'VERSION = 1\n')
+
+    def test_tags_are_ordered_by_number(self):
+        self.assertLess(alerts_release.order('alerts-2026.12.07.9'), alerts_release.order('alerts-2026.12.07.10'))
+
     def test_an_unknown_current_release_is_not_a_first_installation(self):
-        self.shape(1); self.shape(2, version=2)
+        self.shape(1); self.shape(2)
         self.pick(2, fails=False)
         (self.releases/'history.jsonl').unlink()
-        self.assertIn('repair forward', self.pick(1)[0])
+        self.assertIn('is older', self.pick(1)[0])
         (self.releases/'alerts-2026.12.07.2'/'release.json').write_text('{')
         self.assertIn('not known', self.pick(1)[0])
 
@@ -196,49 +186,60 @@ class Releases(unittest.TestCase):
         self.pick(1, fails=False)
         def cut(*_):
             raise KeyboardInterrupt
-        with patch('alerts_release.unit_run', side_effect=cut), self.assertRaises(KeyboardInterrupt):
-            run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'core.service')
-        self.assertEqual([(e['outcome'], e['database_version']) for e in self.log()[-2:]],
-                         [('started', 2), ('interrupted', 2)])
+        for where in ('unit_run', 'link'):
+            with patch(f'alerts_release.{where}', side_effect=cut), self.assertRaises(KeyboardInterrupt):
+                run('--releases', self.releases, 'select', 'alerts-2026.12.07.2', '--check-unit', 'core.service')
+            self.assertEqual([(e['outcome'], e['database_version']) for e in self.log()[-2:]],
+                             [('started', 2), ('interrupted', 2)])
+            alerts_release.link(self.releases, 'current', self.releases/'alerts-2026.12.07.1')
 
-    def test_a_way_back_that_fails_is_never_announced_as_serving(self):
-        self.shape(1); self.shape(2)
-        self.pick(1, fails=False)
-        said, last = self.pick(2, unit=lambda *_: (False, {}))
-        self.assertIn('failed there too', said)
-        self.assertEqual((last['outcome'], self.current()), ('failed', 'VERSION = 1\n'))
-        self.pick(2, fails=False)
-        said, last = self.go('rollback', unit=lambda *_: (False, {}))
-        self.assertEqual((last['action'], last['outcome']), ('rollback', 'failed'))
+    def unit(self, kind, shows, code=0):
+        """Give unit_run these states of a unit, one per look; the last one stays.
 
-    def systemctl(self, body):
-        """Answer unit_run from a fictional systemctl with a state directory."""
-        d = Path(self.tmp.name)/'bin'
-        d.mkdir(exist_ok=True)
-        (d/'id').write_text('old\n'); (d/'n').write_text('0\n')
-        (d/'systemctl').write_text('#!/bin/bash\nd=$(dirname "$0"); shift\n' + body)
-        (d/'systemctl').chmod(0o700)
-        with patch.dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'), patch('alerts_release.time.sleep'), \
-                patch('alerts_release.time.monotonic', side_effect=iter(range(0, 1000, 7))):
-            return alerts_release.unit_run('fictional.service', 1)
+        Each is (InvocationID, ActiveState[, Result, ExecMainCode, ExecMainStatus]).
+        Returns the verdict, its properties and the orders given.
+        """
+        left, orders, clock = list(shows), [], iter(range(0, 10**6))
+        def systemctl(cmd, **kw):
+            if cmd[2] != 'show':
+                orders.append(cmd[2])
+                return subprocess.CompletedProcess(cmd, code, '', '')
+            state = left.pop(0) if len(left) > 1 else left[0]
+            run_id, active, result, main, status = state + ('success', '1', '0')[len(state) - 2:]
+            return subprocess.CompletedProcess(cmd, 0, f'Type={kind}\nActiveState={active}\nResult={result}\n'
+                                               f'ExecMainCode={main}\nExecMainStatus={status}\nInvocationID={run_id}\n')
+        with patch('alerts_release.subprocess.run', side_effect=systemctl), patch('alerts_release.time.sleep'), \
+                patch('alerts_release.time.monotonic', side_effect=lambda: next(clock)):
+            return (*alerts_release.unit_run('fictional.service', 30), orders)
 
-    def test_only_a_run_that_began_here_counts(self):
-        show = 'if [ $1 = show ]; then echo Type={}; echo ActiveState=active; echo Result=success; ' \
-               'echo ExecMainStatus=0; echo InvocationID=$(cat $d/id); exit; fi\n'
-        finite, service = show.format('oneshot'), show.format('simple')
-        fresh = 'n=$(($(cat $d/n)+1)); echo $n >$d/n; echo run$n >$d/id\n'
-        self.assertTrue(self.systemctl(finite + fresh)[0])
-        self.assertTrue(self.systemctl(service + fresh)[0])
-        # A failed start, or one that ran nothing, with the success an earlier run left.
-        for body in (finite + 'exit 1\n', finite + fresh + 'exit 1\n', finite, service + 'exit 1\n'):
-            ok, props = self.systemctl(body)
-            self.assertFalse(ok); self.assertIn('error', props)
-        # The first start only joined a run already going; the second is its own.
-        self.assertTrue(self.systemctl(finite + 'if [ ! -e $d/joined ]; then touch $d/joined; exit; fi\n' + fresh)[0])
-        # The service was started again by itself between two looks.
-        self.assertFalse(self.systemctl(fresh + service)[0])
-        self.assertEqual(self.systemctl('exec sleep 5\n'), (False, {'error': 'TimeoutExpired'}))
-        self.assertEqual(self.systemctl('exit 1\n'), (False, {'error': 'CalledProcessError'}))
+    def test_a_finite_unit_counts_only_when_a_new_run_ended_well(self):
+        old, going = ('a', 'inactive'), ('b', 'activating', 'success', '0', '0')
+        ok, _, orders = self.unit('oneshot', [old, ('b', 'inactive')])
+        self.assertEqual((ok, orders), (True, ['start']))
+        # Joined a run already going, then its own.
+        ok, _, orders = self.unit('oneshot', [('a', 'activating', 'success', '0', '0'), old, ('b', 'inactive')])
+        self.assertEqual((ok, orders), (True, ['start', 'start']))
+        # Joined a run, and a timer began another one: it is followed to its end, never started again.
+        for end, verdict in ((('b', 'inactive'), True), (('b', 'failed', 'exit-code', '1', '1'), False)):
+            ok, props, orders = self.unit('oneshot', [('a', 'activating', 'success', '0', '0'), going, going, end])
+            self.assertEqual((ok, props['ActiveState'], orders), (verdict, end[1], ['start']))
+        for shows in ([old], [old, going], [old, ('', 'inactive')], [old, ('b', 'inactive', 'success', '2', '0')],
+                      [old, ('b', 'inactive', 'success', '0', '0')]):
+            self.assertFalse(self.unit('oneshot', shows)[0], shows)
+        self.assertFalse(self.unit('oneshot', [old, ('b', 'inactive')], code=1)[0])
+
+    def test_a_service_counts_only_when_it_was_restarted_and_stays(self):
+        old, new = ('a', 'active', 'success', '0', '0'), ('b', 'active', 'success', '0', '0')
+        self.assertEqual(self.unit('simple', [old, new])[::2], (True, ['restart']))
+        for shows in ([old], [old, ('', 'active')], [old, ('b', 'activating')], [old, new, ('c', 'active')],
+                      [old, new, ('b', 'failed')]):
+            self.assertFalse(self.unit('simple', shows)[0], shows)
+        self.assertFalse(self.unit('simple', [old, new], code=1)[0])
+
+    def test_a_systemctl_that_hangs_or_fails_is_a_failed_check(self):
+        for error in (subprocess.TimeoutExpired('systemctl', 1), subprocess.CalledProcessError(1, 'systemctl')):
+            with patch('alerts_release.subprocess.run', side_effect=error):
+                self.assertEqual(alerts_release.unit_run('fictional.service', 1), (False, {'error': type(error).__name__}))
 
     def test_a_release_carries_the_newest_database_version_of_its_tag(self):
         (self.repo/'schemas').mkdir()
