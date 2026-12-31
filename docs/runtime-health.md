@@ -11,6 +11,9 @@ changed is read on every pass for 10 minutes. A change is therefore seen up to 5
 minutes later than on every pass. A pass that does not read one repeats its last
 state with `read_at`, the time of that read, and leaves its incident untouched.
 Every other kind is read on every pass.
+The memory review and profile renewal reads of one host share one ssh login
+(`scripts/shared_ssh.py`); when it cannot be opened, each logs in by itself. The
+provider check keeps its own.
 It retains the same ID, initial issue time and open state, so the receiver sees
 fresh evidence and the core creates no second open notification. Verified recovery
 resolves the same incident. An unreadable probe remains an observation problem.
