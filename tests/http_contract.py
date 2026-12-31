@@ -188,7 +188,7 @@ class Contract(unittest.TestCase):
         self.config['database']=str(database); self.path.write_text(json.dumps(self.config))
         binary=str(ROOT/'target/debug/daimon-alerts')
         with socket.socket() as taken:
-            taken.bind(('127.0.0.1',int(self.base.rsplit(':',1)[1]))); taken.listen()
+            taken.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); taken.bind(('127.0.0.1',int(self.base.rsplit(':',1)[1]))); taken.listen()
             refused=subprocess.run([binary,'serve',str(self.path)],capture_output=True,timeout=5)
         self.assertNotEqual(refused.returncode,0); self.assertIn(b'cannot bind listener',refused.stderr)
         self.assertEqual(version(database),1)
