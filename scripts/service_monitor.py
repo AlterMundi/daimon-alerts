@@ -143,6 +143,15 @@ DMK_LIFECYCLE_STATES = {
 DMK_ERROR_EPISODE_SECONDS = 90000
 
 
+# These describe daily or slower work and are mostly read over ssh, where every
+# read is a login on the observed host. Once settled they are read this often.
+CALM_KINDS = {'dmk_lifecycle', 'profile_renewal', 'provider_auth'}
+CALM_SECONDS = 300
+# A state that just changed is read on every pass for this long, so a recovery
+# or a second failure is seen at once. A lasting failure is calm again.
+CHANGED_SECONDS = 600
+
+
 PROFILE_RENEWAL_STATES = {
     'healthy', 'observation_unreadable', 'renewal_failing', 'renewal_overdue',
     'profiles_expired', 'admission_renew_exhausted', 'admission_renew_repeated',
@@ -683,6 +692,8 @@ class Monitor:
                              'CREATE TABLE IF NOT EXISTS runtime_counters(id TEXT PRIMARY KEY, content TEXT);'
                              'CREATE TABLE IF NOT EXISTS status(value TEXT);'
                              'CREATE TABLE IF NOT EXISTS memory_recovery(id TEXT PRIMARY KEY, since INTEGER, sampled INTEGER);'
+                             'CREATE TABLE IF NOT EXISTS calm_reads(id TEXT PRIMARY KEY, target TEXT, '
+                             'state TEXT, read_at INTEGER, changed_at INTEGER);'
                              'CREATE TABLE IF NOT EXISTS lifecycle_errors('
                              'target TEXT, reason TEXT, seen INTEGER, PRIMARY KEY(target,reason));')
         binding = binding_digest(config)
@@ -1260,6 +1271,27 @@ class Monitor:
                             (target['id'], since, now))
         return now - since >= 120
 
+    def calm_read(self, target, now):
+        """The last read of a calm target while it is still good; None when due."""
+        if target['kind'] not in CALM_KINDS:
+            return None
+        row = self.db.execute('SELECT target,state,read_at,changed_at FROM calm_reads WHERE id=?',
+                              (target['id'],)).fetchone()
+        if (row is None or row[0] != json.dumps(target, sort_keys=True)
+                or not 0 <= now - row[2] < CALM_SECONDS or now - row[3] < CHANGED_SECONDS):
+            return None
+        # `read_at` says how old it is: a kept state is never shown as a new read.
+        return dict(id=target['id'], state=row[1], read_at=row[2])
+
+    def keep_read(self, target, state, now):
+        selected = json.dumps(target, sort_keys=True)
+        with self.db:
+            row = self.db.execute('SELECT target,state,changed_at FROM calm_reads WHERE id=?',
+                                  (target['id'],)).fetchone()
+            changed = row[2] if row and row[:2] == (selected, state) and row[2] <= now else now
+            self.db.execute('INSERT OR REPLACE INTO calm_reads VALUES(?,?,?,?,?)',
+                            (target['id'], selected, state, now, changed))
+
     def tick(self, check=probe, now=None):
         live_clock = now is None
         now = int(time.time()) if now is None else now
@@ -1282,6 +1314,14 @@ class Monitor:
             except (OSError, ValueError, KeyError, TypeError):
                 registry['_registry_state'] = 'observation_unreadable'
             targets.append(registry)
+        due = []
+        for target in targets:
+            kept = self.calm_read(target, now)
+            if kept:
+                rows.append(kept)
+            else:
+                due.append(target)
+        targets = due
         # Probe independent hosted bodies concurrently, with a fixed upper bound.
         # SQLite/counter/incident changes remain serialized in the existing tick.
         def observe(target):
@@ -1345,12 +1385,18 @@ class Monitor:
                        state=reason if resolution_ready and not transition_pending else 'recovery_pending')
             if '_conversation_receivers' in observed:
                 row['receivers'] = observed['_conversation_receivers']
+            if target['kind'] in CALM_KINDS:
+                row['read_at'] = observed_at
             rows.append(row)
             # Do not mutate uncertain revisions while acceptance is pending.
             if available:
                 # Unknown observation never resolves a retained outage.
                 if resolution_ready and not transition_pending:
                     self.transition(observed, reason, observed_at)
+                    # Only after its incident is durable: a read that could not
+                    # be told is made again on the next pass.
+                    if target['kind'] in CALM_KINDS:
+                        self.keep_read(target, reason, observed_at)
                 # Retain the incident/outbox before consuming the counter edge.
                 # Service outage or a crash must not erase an observed restart.
                 if counters is not None:

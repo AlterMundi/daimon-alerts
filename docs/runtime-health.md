@@ -4,6 +4,13 @@ Use the existing `scripts/service_monitor.py` durable producer and the receiving
 Alerts core/Telegram/Sessions adapter. No model, bot consumer, Matrix inbox or
 failed-input replay is part of observation or infrastructure recovery.
 The existing probe renews an unchanged open incident at most once per minute.
+`dmk_lifecycle`, `profile_renewal` and `provider_auth` describe daily or slower
+work, and each read may be an ssh login on the observed host. While their state
+does not change they are read every 5 minutes, whatever the timer; a state that
+changed is read on every pass for 10 minutes. A change is therefore seen up to 5
+minutes later than on every pass. A pass that does not read one repeats its last
+state with `read_at`, the time of that read, and leaves its incident untouched.
+Every other kind is read on every pass.
 It retains the same ID, initial issue time and open state, so the receiver sees
 fresh evidence and the core creates no second open notification. Verified recovery
 resolves the same incident. An unreadable probe remains an observation problem.

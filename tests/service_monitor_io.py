@@ -1347,6 +1347,102 @@ class Durable(unittest.TestCase):
         finally:monitor.close()
 
 
+class Service:
+    """The service's client: it accepts everything, or it is down."""
+    down = False
+
+    def call(self, _method, _route, value=None):
+        if self.down:
+            raise Unavailable()
+        return dict(value or {})
+
+
+class Calm(unittest.TestCase):
+    """Slow states are read rarely, and what is not read is never shown as new."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.cfg = configuration(Path(self.temporary.name))
+        self.cfg['targets'] = [
+            dict(id=kind.replace('_', '-'), resource_ref='body', kind=kind, command=['/fictional/probe'])
+            for kind in ('dmk_lifecycle', 'profile_renewal', 'provider_auth')
+        ] + [dict(id='attention', resource_ref='body', kind='attention_heartbeat', command=['/fictional/probe'])]
+        self.client = Service()
+        self.monitor = Monitor(self.cfg, self.client)
+        self.addCleanup(lambda: self.monitor.close())
+        self.states = {}
+        self.reads = []
+
+    def check(self, target):
+        self.reads.append(target['id'])
+        return self.states.get(target['id'], 'healthy')
+
+    def passes(self, start, end, step=30):
+        """How many times each target was read by the passes of [start, end)."""
+        self.reads = []
+        for now in range(start, end, step):
+            self.result = self.monitor.tick(self.check, now=now)
+        return {t['id']: self.reads.count(t['id']) for t in self.cfg['targets']}
+
+    def open(self, target):
+        row = self.monitor.db.execute('SELECT content FROM incidents WHERE id=?', (target,)).fetchone()
+        return bool(row) and json.loads(row[0])['processing_state'] == 'open'
+
+    def test_settled_states_are_read_every_five_minutes(self):
+        self.states['dmk-lifecycle'] = 'dmk_review_unconfirmed'
+        self.passes(0, 600)
+        # Also a lasting failure: an hour of it is twelve reads, not 120.
+        self.assertEqual(self.passes(600, 4200), {
+            'dmk-lifecycle': 12, 'profile-renewal': 12, 'provider-auth': 12, 'attention': 120})
+        self.assertTrue(self.open('dmk-lifecycle'))
+
+    def test_a_change_is_told_within_five_minutes_and_then_followed_closely(self):
+        self.passes(0, 1200)
+        self.states['provider-auth'] = 'provider_login_required'
+        self.passes(1200, 1530)
+        self.assertTrue(self.open('provider-auth'))
+        # The recovery that follows is seen by the very next pass.
+        self.states['provider-auth'] = 'healthy'
+        self.assertEqual(self.passes(1530, 1560)['provider-auth'], 1)
+        self.assertFalse(self.open('provider-auth'))
+
+    def test_a_kept_state_says_when_it_was_read_and_renews_nothing(self):
+        self.states['dmk-lifecycle'] = 'dmk_review_unconfirmed'
+        self.passes(0, 630)
+        before = self.monitor.db.execute('SELECT content FROM incidents').fetchall()
+        read = {row['id']: row for row in self.result['targets']}['dmk-lifecycle']['read_at']
+        self.assertEqual(self.passes(630, read + 300)['dmk-lifecycle'], 0)
+        row = {row['id']: row for row in self.result['targets']}['dmk-lifecycle']
+        self.assertEqual(row, {'id': 'dmk-lifecycle', 'state': 'dmk_review_unconfirmed', 'read_at': read})
+        self.assertEqual(self.monitor.db.execute('SELECT content FROM incidents').fetchall(), before)
+        self.assertEqual(self.passes(read + 300, read + 330)['dmk-lifecycle'], 1)
+
+    def test_a_read_that_could_not_be_told_is_made_again(self):
+        self.passes(0, 1200)
+        # Another notice waits for the service, so nothing new is written down.
+        self.client.down = True
+        self.states['attention'] = 'attention_stopped'
+        self.passes(1200, 1230)
+        self.states['profile-renewal'] = 'renewal_failing'
+        self.assertGreater(self.passes(1230, 1620)['profile-renewal'], 1)
+        self.assertFalse(self.open('profile-renewal'))
+        self.client.down = False
+        self.assertEqual(self.passes(1620, 1650)['profile-renewal'], 1)
+        self.assertTrue(self.open('profile-renewal'))
+
+    def test_a_clock_that_goes_back_does_not_silence_a_target(self):
+        self.passes(10000, 11200)
+        # Long settled at 10700, but its last read is later than that.
+        self.assertEqual(self.passes(10700, 10730)['provider-auth'], 1)
+
+    def test_a_changed_probe_is_read_at_once(self):
+        self.passes(0, 1200)
+        self.assertIsNotNone(self.monitor.calm_read(self.cfg['targets'][0], 1200))
+        other = dict(self.cfg['targets'][0], command=['/fictional/other'])
+        self.assertIsNone(self.monitor.calm_read(other, 1200))
+
+
 class Extension(unittest.TestCase):
     def test_addition_preserves_history_and_lost_reply_retry(self):
         with tempfile.TemporaryDirectory() as directory:
