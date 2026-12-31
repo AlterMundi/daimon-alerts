@@ -5,11 +5,15 @@ Alerts core/Telegram/Sessions adapter. No model, bot consumer, Matrix inbox or
 failed-input replay is part of observation or infrastructure recovery.
 The existing probe renews an unchanged open incident at most once per minute.
 `dmk_lifecycle`, `profile_renewal` and `provider_auth` describe daily or slower
-work, and each read may be an ssh login on the observed host. While their state
-does not change they are read every 5 minutes, whatever the timer; a state that
-changed is read on every pass for 10 minutes. A change is therefore seen up to 5
-minutes later than on every pass. A pass that does not read one repeats its last
-state with `read_at`, the time of that read, and leaves its incident untouched.
+work, and each read may be an ssh login on the observed host. While healthy they
+are read every 5 minutes, whatever the timer, so a failure is seen up to 5 minutes
+later than on every pass. Any other state is read every minute, because only a
+real read renews its incident and the service calls it stale after
+`freshness_seconds`: keep that above 150. A state that changed is read on every
+pass for 10 minutes. A pass that does not read one repeats its last state with
+`read_at`, the time of that read, and leaves its incident untouched. The provider
+check has its own 5-minute answer on the observed host, so a provider failure can
+be seen up to about 10 minutes late.
 Every other kind is read on every pass.
 The memory review and profile renewal reads of one host share one ssh login
 (`scripts/shared_ssh.py`); when it cannot be opened, each logs in by itself. The

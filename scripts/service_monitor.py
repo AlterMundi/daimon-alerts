@@ -144,11 +144,15 @@ DMK_ERROR_EPISODE_SECONDS = 90000
 
 
 # These describe daily or slower work and are mostly read over ssh, where every
-# read is a login on the observed host. Once settled they are read this often.
+# read is a login on the observed host. While healthy they are read this often.
 CALM_KINDS = {'dmk_lifecycle', 'profile_renewal', 'provider_auth'}
 CALM_SECONDS = 300
+# Anything else keeps an incident open, and the service calls an incident stale
+# when it is not renewed (180 s as installed). Only a real read renews it, so
+# this leaves room for the timer's interval and a slow pass.
+OPEN_SECONDS = 60
 # A state that just changed is read on every pass for this long, so a recovery
-# or a second failure is seen at once. A lasting failure is calm again.
+# or a second failure is seen at once.
 CHANGED_SECONDS = 600
 
 
@@ -1278,7 +1282,8 @@ class Monitor:
         row = self.db.execute('SELECT target,state,read_at,changed_at FROM calm_reads WHERE id=?',
                               (target['id'],)).fetchone()
         if (row is None or row[0] != json.dumps(target, sort_keys=True)
-                or not 0 <= now - row[2] < CALM_SECONDS or now - row[3] < CHANGED_SECONDS):
+                or not 0 <= now - row[2] < (CALM_SECONDS if row[1] == 'healthy' else OPEN_SECONDS)
+                or now - row[3] < CHANGED_SECONDS):
             return None
         # `read_at` says how old it is: a kept state is never shown as a new read.
         return dict(id=target['id'], state=row[1], read_at=row[2])
