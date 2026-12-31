@@ -1,5 +1,5 @@
 use crate::model::*;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Mutex};
@@ -577,22 +577,26 @@ impl Store {
         tx.execute("DELETE FROM observers WHERE id=?", [observer])?;
         self.status(tx, actor)
     }
-    pub fn backup(&self, destination: &Path) -> Result<()> {
-        if destination.exists() {
-            return Err(Error(409, "provenance_conflict"));
-        }
-        let con = self
-            .connection
-            .lock()
-            .map_err(|_| Error(500, "internal_error"))?;
-        con.backup(rusqlite::MAIN_DB, destination, None)?;
-        let copy = Connection::open(destination)?;
-        let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if check != "ok" {
-            return Err(Error(500, "internal_error"));
-        }
-        Ok(())
+}
+
+/// Copy the live database without opening it as a service, so the source is
+/// never migrated and the copy keeps the schema version it had.
+pub fn backup(config: &Config, destination: &Path) -> Result<()> {
+    if destination.exists() {
+        return Err(Error(409, "provenance_conflict"));
     }
+    let con = Connection::open_with_flags(
+        &config.database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    con.busy_timeout(std::time::Duration::from_secs(2))?;
+    con.backup(rusqlite::MAIN_DB, destination, None)?;
+    let copy = Connection::open(destination)?;
+    let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(Error(500, "internal_error"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -777,6 +781,27 @@ mod tests {
         .unwrap();
         let held = call(&store, "PUT", &path, Page::default(), json!({"request_id": "attempt-4", "outcome": "withheld", "withheld_reason": "daimon_handles"})).unwrap();
         assert_eq!(held.1["state"], "withheld");
+    }
+
+    #[test]
+    fn backup_of_a_version_one_database_migrates_neither_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, copy) = (dir.path().join("state.sqlite"), dir.path().join("copy"));
+        assert!(backup(&config(&path), &copy).is_err());
+        assert!(!path.exists());
+        let _ = std::fs::remove_file(&copy);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!("../schemas/001.sql"))
+            .unwrap();
+        backup(&config(&path), &copy).unwrap();
+        for file in [&path, &copy] {
+            let version: i64 = Connection::open(file)
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+        }
     }
 
     #[test]

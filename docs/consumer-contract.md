@@ -135,8 +135,8 @@ consumer pinned to the v1 closed schema keeps working until some receiver sends
 deliveries) must adopt the revision 1.1 schema before any receiver starts
 sending `withheld`. Service storage migrates to SQLite `user_version` 2 on first
 start (deliveries table rebuilt to admit `withheld`, rows and sequence
-preserved); a pre-1.1 binary refuses version 2, so a service rollback requires
-restoring a pre-upgrade backup.
+preserved); a pre-1.1 binary refuses version 2, so the service is repaired
+forward: an older copy would forget later claims and allow a second send.
 
 Acknowledgment is keyed by authenticated actor and request_id under the incident.
 Replay returns its original time, including after resolution. Another actor's same

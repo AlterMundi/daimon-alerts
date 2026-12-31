@@ -7,6 +7,11 @@ commit and the SHA256 of every file. `current` and `previous` are symlinks.
 Observers and units name paths under `current/`, so selecting a release never
 changes an observer binding. Release directories are never edited in place:
 a fix is a new tag on main, built and selected with this tool.
+
+A core migrates its database on start and an older core refuses a newer one.
+Each release records the database version its core reads, and no switch goes
+back to a core that cannot read the live database: that database is never
+replaced by an older copy, which would allow notices to be sent again.
 """
 
 import argparse
@@ -18,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -71,6 +77,39 @@ def release_dir(releases, tag):
     return releases / tag
 
 
+def core_reads(meta):
+    """Newest database version the core of a release reads; None without a core."""
+    # Releases built before this field was recorded read version 1.
+    return meta.get('database_version', 1) if 'daimon-alerts' in meta['files'] else None
+
+
+def live_version(config):
+    """Version of the service's database, read without changing it."""
+    database = Path(json.loads(config.read_text())['database']).absolute()
+    try:
+        with contextlib.closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=5)) as con:
+            return con.execute('PRAGMA user_version').fetchone()[0]
+    except sqlite3.Error as error:
+        raise SystemExit(f'cannot read the version of the live database: {error}')
+
+
+def refusal(meta, args):
+    """Why the core of this release cannot serve the live database, or None."""
+    reads = core_reads(meta)
+    if reads is None or args.service_config is None:
+        return None
+    version = live_version(args.service_config)
+    if version > reads:
+        return f'the core of {meta["tag"]} reads database version {reads} and the live database is version {version}'
+    return None
+
+
+def need_config(args, *metas):
+    """Between cores of different database versions the live one must be known."""
+    if args.service_config is None and len({core_reads(m) for m in metas} - {None}) > 1:
+        raise SystemExit('these releases read different database versions; name the service with --service-config')
+
+
 def build(args):
     target = release_dir(args.releases, args.tag)
     commit = git(args.repo, 'rev-parse', '--verify', args.tag + '^{commit}')
@@ -122,6 +161,10 @@ def build(args):
                         branch=args.branch, built_at=int(time.time()), files=inventory(staging))
             if core:
                 meta['core_from'] = core
+            if 'daimon-alerts' in meta['files']:
+                names = git(args.repo, 'ls-tree', '--name-only', commit, 'schemas/').splitlines()
+                meta['database_version'] = max(
+                    (int(m[1]) for m in (re.fullmatch(r'schemas/(\d{3})\.sql', n) for n in names) if m), default=1)
             (staging / 'release.json').write_text(json.dumps(meta, indent=1, sort_keys=True) + '\n')
             for p in sorted(staging.rglob('*'), reverse=True):
                 p.chmod(0o500 if p.is_dir() or os.access(p, os.X_OK) else 0o400)
@@ -174,6 +217,37 @@ def unit_run(unit, timeout):
     return True, props
 
 
+def run_checks(args):
+    """Run every check unit; return their properties and the ones that failed."""
+    checks, failed = {}, []
+    for unit in args.check_unit:
+        ok, checks[unit] = unit_run(unit, args.timeout)
+        if not ok:
+            failed.append(unit)
+    return checks, failed
+
+
+def restore(args, target, prior, meta):
+    """After a failed check: go back only to a core that reads the live database.
+
+    Returns the outcome and a sentence saying what serves now.
+    """
+    why = refusal(meta, args)
+    if not why:
+        link(args.releases, 'current', prior)
+        _, failed = run_checks(args)
+        # The failed core may have migrated the database until it was replaced.
+        why = refusal(meta, args)
+        if not why:
+            if failed:
+                return 'rollback_failed', f'current restored to {prior.name}, but {", ".join(failed)} failed there too'
+            return 'rolled_back', f'current restored to {prior.name}'
+        link(args.releases, 'current', target)
+    run_checks(args)
+    return 'kept_forward', (f'{why}; current stays on {target.name} with its database as it is: '
+                            'repair forward with a new release')
+
+
 def select(args):
     target = release_dir(args.releases, args.tag)
     with locked(args.releases):
@@ -182,6 +256,14 @@ def select(args):
         prior = current.resolve() if current.is_symlink() else None
         if prior == target.resolve():
             raise SystemExit(f'{args.tag} is already current')
+        # A damaged current release never blocks the switch that repairs it.
+        if prior and not (prior / 'release.json').is_file():
+            prior = None
+        before = json.loads((prior / 'release.json').read_text()) if prior else None
+        if before:
+            need_config(args, meta, before)
+        if why := refusal(meta, args):
+            raise SystemExit(f'{why}; nothing was changed')
         link(args.releases, 'current', target)
         if prior:
             link(args.releases, 'previous', prior)
@@ -190,12 +272,10 @@ def select(args):
             ok, props = unit_run(unit, args.timeout)
             checks[unit] = props
             if not ok:
-                if prior:
-                    link(args.releases, 'current', prior)
-                    for again in args.check_unit:
-                        unit_run(again, args.timeout)
-                history(args.releases, action='select', tag=args.tag, outcome='rolled_back', failed=unit, checks=checks)
-                raise SystemExit(f'{unit} failed on {args.tag}; current restored to {prior.name if prior else None}')
+                outcome, said = restore(args, target, prior, before) if prior else \
+                    ('failed', f'there was no earlier release; current stays on {args.tag}')
+                history(args.releases, action='select', tag=args.tag, outcome=outcome, failed=unit, checks=checks)
+                raise SystemExit(f'{unit} failed on {args.tag}; {said}')
         history(args.releases, action='select', tag=args.tag, commit=meta['commit'], outcome='serving',
                 previous=prior.name if prior else None, checks=checks)
     print(json.dumps(dict(serving=args.tag, previous=prior.name if prior else None, checks=checks)))
@@ -207,12 +287,17 @@ def rollback(args):
         if not previous.is_symlink():
             raise SystemExit('no previous release to roll back to')
         now, before = current.resolve(), previous.resolve()
-        verify(before)
+        meta = verify(before)
+        need_config(args, meta, json.loads((now / 'release.json').read_text()))
+        if why := refusal(meta, args):
+            raise SystemExit(f'{why}; nothing was changed: repair forward with a new release')
         link(args.releases, 'current', before)
         link(args.releases, 'previous', now)
-        for unit in args.check_unit:
-            unit_run(unit, args.timeout)
-        history(args.releases, action='rollback', tag=before.name, previous=now.name)
+        checks, failed = run_checks(args)
+        history(args.releases, action='rollback', tag=before.name, previous=now.name, checks=checks,
+                outcome='failed' if failed else 'serving')
+        if failed:
+            raise SystemExit(f'current is {before.name}, but {", ".join(failed)} failed there')
     print(json.dumps(dict(serving=before.name, previous=now.name)))
 
 
@@ -264,7 +349,10 @@ def main(argv=None):
         if name == 'select':
             s.add_argument('tag')
         s.add_argument('--check-unit', action='append', default=[],
-                       help='user unit run (oneshot) or restarted after the switch; a failure restores the previous release')
+                       help='user unit run (oneshot) or restarted after the switch; a failure restores the previous release '
+                            'if its core reads the live database')
+        s.add_argument('--service-config', type=Path, metavar='FILE',
+                       help='private service JSON; needed between cores that read different database versions')
         s.add_argument('--timeout', type=int, default=120)
     sub.add_parser('gc')
     sub.add_parser('status')

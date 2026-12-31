@@ -281,7 +281,8 @@ the unavailable service to certify its own health.
 ## Backup and rollback
 
 `daimon-alerts backup PRIVATE_CONFIG NEW_DESTINATION` uses online SQLite backup and
-`PRAGMA integrity_check`. It refuses an existing destination. Retain checksums and
+`PRAGMA integrity_check`. It refuses an existing destination and never migrates the
+source: the copy keeps the schema version the database had. Retain checksums and
 bounded rolling snapshots (operator policy, e.g. seven daily copies) outside the
 service state directory; permission/access follows the existing backup route.
 Backup restores must not overwrite later live receipts: stop only the Alerts
@@ -299,7 +300,12 @@ verified core executable and records its tag, commit and SHA256 under
 `core_from`, so a script-only release needs no new Rust build. Then
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
-switch; a failed check restores the previous release. `rollback` swaps back,
+switch; a failed check restores the previous release and checks it there too.
+`release.json` records the `database_version` the core reads. Between cores that
+read different versions, `select` and `rollback` need `--service-config
+PRIVATE_CONFIG`, and neither goes back to a core that cannot read the live
+database: after a failed check `select` then stays on the new release and records
+`kept_forward`, to be repaired with a newer one. `rollback` swaps back,
 `gc` keeps only current and previous (their release.json stays in `retired/`),
 `status` reports the tags and whether their files still match. Units and
 observer targets name paths under `current/`, so a release switch never changes
@@ -322,10 +328,12 @@ verified snapshot before future migrations.
 Migration 2 (contract revision 1.1) runs transactionally on the first start of a
 1.1 core: it rebuilds the deliveries table so its state constraint admits
 `withheld`, copying every row with its sequence and the AUTOINCREMENT high-water
-mark, and sets `user_version` 2. No receipt is rewritten or backfilled. Take a
-verified `backup` snapshot first. A pre-1.1 core refuses `user_version` 2, so
-after this migration a software rollback is not possible without restoring that
-snapshot (which discards later receipts); prefer rolling forward. Preserve observer projection revision
+mark, and sets `user_version` 2. No receipt is rewritten or backfilled. The core
+takes its listening address first, so a start that cannot serve does not migrate.
+A pre-1.1 core refuses `user_version` 2, so once migrated the service is repaired
+forward, not rolled back. Do not restore a copy taken before the migration once
+the service has run: it forgets the later claims and receipts, and those notices
+would be allowed out again. Preserve observer projection revision
 state and receipt/reconciliation evidence on software rollback.
 
 Retention prunes old resolved incidents only if no pending/uncertain delivery
