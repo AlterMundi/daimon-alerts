@@ -281,7 +281,8 @@ the unavailable service to certify its own health.
 ## Backup and rollback
 
 `daimon-alerts backup PRIVATE_CONFIG NEW_DESTINATION` uses online SQLite backup and
-`PRAGMA integrity_check`. It refuses an existing destination. Retain checksums and
+`PRAGMA integrity_check`. It refuses an existing destination and never migrates the
+source: the copy keeps the schema version the database had. Retain checksums and
 bounded rolling snapshots (operator policy, e.g. seven daily copies) outside the
 service state directory; permission/access follows the existing backup route.
 Backup restores must not overwrite later live receipts: stop only the Alerts
@@ -299,7 +300,14 @@ verified core executable and records its tag, commit and SHA256 under
 `core_from`, so a script-only release needs no new Rust build. Then
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
-switch; a failed check restores the previous release. `rollback` swaps back,
+switch, and counts only when that new run succeeded. Selection only goes forward:
+when a check fails the new release stays selected, `history.jsonl` says `failed`,
+and the repair is a newer release. None is selected after a newer tag, below the
+highest `database_version` already selected, or without a core over one that has
+it. There is no `rollback`: to return to earlier code, tag it as a new release.
+A `started` line with no final one is an installation cut short: its release may be
+current with checks unseen. Run those units by hand or select a newer release,
+since `select` of the current one answers that it is already current.
 `gc` keeps only current and previous (their release.json stays in `retired/`),
 `status` reports the tags and whether their files still match. Units and
 observer targets name paths under `current/`, so a release switch never changes
@@ -314,10 +322,22 @@ published, and the retained `code_only` relocation receipt lets a lost reply be
 resumed. Stop the observer's timer while switching and select the new config in
 the unit in the same step.
 
-Code rollback selects the previous pinned release and restarts only Alerts and/or
-its observer. Never restore old state merely to roll software back. Migration
-v1 is transactional; a future unsupported version refuses startup. Take an online
-verified snapshot before future migrations. Preserve observer projection revision
+To return to earlier code, tag it on main as a new release and select that.
+Never restore old state merely to return to earlier software. Migration
+v1 is transactional; a future unsupported version refuses startup. An online
+verified snapshot taken before a migration serves only against loss of the data,
+never to return to an earlier release; delete it once the service is confirmed.
+
+Migration 2 (contract revision 1.1) runs transactionally on the first start of a
+1.1 core: it rebuilds the deliveries table so its state constraint admits
+`withheld`, copying every row with its sequence and the AUTOINCREMENT high-water
+mark, and sets `user_version` 2. No receipt is rewritten or backfilled. The core
+takes its listening address first, so a start that cannot serve does not migrate.
+A pre-1.1 core refuses `user_version` 2, so once migrated the service is repaired
+forward, not rolled back. Limit: a new core that fails before it migrates, for a
+reason other than its address, also leaves Alerts down until that repair. Do not restore a copy taken before the migration once
+the service has run: it forgets the later claims and receipts, and those notices
+would be allowed out again. Preserve observer projection revision
 state and receipt/reconciliation evidence on software rollback.
 
 Retention prunes old resolved incidents only if no pending/uncertain delivery

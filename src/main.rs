@@ -1,4 +1,7 @@
-use daimon_alerts::{model::Config, store::Store};
+use daimon_alerts::{
+    model::Config,
+    store::{self, Store},
+};
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
 fn load(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
@@ -30,12 +33,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         libc_umask(0o077);
     }
-    let store = Arc::new(Store::open(config).map_err(|_| "cannot open durable state")?);
     match args[1].as_str() {
         "serve" if args.len() == 3 => {
+            // Take the address first: a start that cannot serve must not migrate.
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .map_err(|_| "cannot bind listener")?;
+            let store = Arc::new(Store::open(config).map_err(|_| "cannot open durable state")?);
             axum::serve(listener, daimon_alerts::router(store))
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;
@@ -43,8 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|_| "listener stopped unexpectedly")?;
         }
-        "backup" if args.len() == 4 => store
-            .backup(Path::new(&args[3]))
+        "backup" if args.len() == 4 => store::backup(&config, Path::new(&args[3]))
             .map_err(|_| "backup failed; retain source and inspect destination")?,
         _ => return Err("invalid command".into()),
     }

@@ -1,0 +1,17 @@
+{
+  "schema": "daimon-alerts/v1",
+  "contract_revision": "1.1",
+  "receipt_outcomes": [
+    "delivered",
+    "uncertain",
+    "failed",
+    "withheld"
+  ],
+  "delivery_states": [
+    "pending",
+    "uncertain",
+    "delivered",
+    "failed",
+    "withheld"
+  ]
+}

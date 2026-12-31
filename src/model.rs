@@ -3,6 +3,11 @@ use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA: &str = "daimon-alerts/v1";
+/// Additive minor revision of the v1 wire contract. Revision 1.1 adds the
+/// final `withheld` receipt outcome and delivery state.
+pub const CONTRACT_REVISION: &str = "1.1";
+pub const RECEIPT_OUTCOMES: &[&str] = &["delivered", "uncertain", "failed", "withheld"];
+pub const DELIVERY_STATES: &[&str] = &["pending", "uncertain", "delivered", "failed", "withheld"];
 pub const CODES: &[&str] = &[
     "payment_required",
     "quota_exhausted",
@@ -199,11 +204,33 @@ pub struct ReceiptInput {
     pub message_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withheld_reason: Option<String>,
+}
+/// A bounded safe reason code, e.g. `resolution_silent`; never free text.
+pub fn reason_code(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 impl ReceiptInput {
     pub fn valid(&self) -> bool {
+        let withheld = self.outcome == "withheld";
         id(&self.request_id)
-            && ["uncertain", "delivered", "failed"].contains(&self.outcome.as_str())
+            && RECEIPT_OUTCOMES.contains(&self.outcome.as_str())
+            // A withheld notice was deliberately never sent: it carries a reason
+            // code and no message/destination reference. Other outcomes carry no reason.
+            && (if withheld {
+                self.withheld_reason.as_deref().is_some_and(reason_code)
+                    && self.message_ref.is_none()
+                    && self.destination_ref.is_none()
+            } else {
+                self.withheld_reason.is_none()
+            })
             && self
                 .message_ref
                 .iter()
