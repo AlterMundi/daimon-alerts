@@ -61,14 +61,53 @@ For `memory_runtime.py` supervised by HMK's finite service, select
 `worker_mode: "oneshot"`, `worker_unit: "hmk-memory-worker.service"` and
 `worker_systemd_scope: "user"` (or `"system"` for a system manager). The observer
 checks LoadState, Type, ActiveState, Result, ExecMainCode and ExecMainStatus.
-A completed exit 0 with an idle/pending receipt is observable; exit 2 preserves
-pending work and is also observable even though systemd marks the unit failed.
+A finished run that systemd counted as success (`Result=success`) with an
+idle/pending receipt is observable whatever its exit status: a unit whose
+`SuccessExitStatus` includes 2 (work remains) reports `Result=success` and
+`ExecMainStatus=2`. Exit 2 that systemd counts as a failure (`Result=exit-code`)
+with a pending receipt also preserves pending work and is observable.
 Its provider incident remains open. Systemd may discard successful invocation
 metadata after a unit becomes inactive; a fresh idle/pending HMK receipt is then
 required, and no invocation is inferred from the unit alone. Exit 1, signal death
 or an inactive unit with a running receipt requires attention. Missing/mismatched
-supervision is unreadable. Receipt age still detects overdue observation;
-an active timer does not certify the last worker invocation. Select freshness
+supervision is unreadable, and so is a failed, incomplete or timed-out
+`systemctl show` reply. A read with a part missing never declares recovery: an
+incident that is already open neither closes nor changes on it, and only a
+complete healthy read closes it. Nor does it hide a confirmed failure: a failed
+run that the unit confirms is reported as worker_stopped even while the receipt
+cannot be read.
+
+The receipt is read by one pure function, `read_receipt`. From the raw receipt
+and the configuration, it returns either a complete valid reading or
+"unreadable", and nothing is written or decided before it returns. Only a valid
+reading may update `blocked-phases.json` or close an incident.
+
+- Required: `schema` and `updated_ns`.
+- Required: `state`, one of `running`, `idle` or `pending`, the states DMK's
+  worker writes.
+- Required: `phases`. Each phase is `capture`, `organization` or `index`, with a
+  `state` of `idle`, `complete`, `pending` or `deferred`.
+- Optional: a phase's `reason_code` and `alert_id`.
+- `started_ns` is required when `worker_daily_utc` is set.
+- No phase at all is valid only while `running`, at the worker's first checkpoint.
+
+A run in progress is not evidence of recovery, so it never closes an open
+incident; the incident it holds stays open. A oneshot worker is judged when its
+unit is no longer active and the receipt is finished. A continuous worker is
+judged once a phase has finished.
+
+An open incident closes only on a finished valid reading whose `updated_ns` is
+later than the incident's `source_at`. `source_at` is in whole seconds on this
+host's realtime clock, the one DMK uses for `updated_ns`, so it counts from the
+following second. A receipt written before the incident opened therefore never
+closes it. A stored incident without a usable `source_at` closes on any
+finished valid healthy reading, as before. A `blocked-phases.json` that is not
+a list of phase names is unreadable, like the receipt. Receipts may be up to
+1 MiB, which leaves room for hundreds of set-aside batches.
+
+An operational outbox that is not created yet makes a healthy observation
+unreadable, but never replaces a confirmed failure. Receipt age still detects
+overdue observation; an active timer does not certify the last worker invocation. Select freshness
 for the actual authorized cadence, including expected maximum runtime and grace.
 The observer never starts the worker or retries a request.
 
@@ -82,8 +121,14 @@ Malformed bindings/journals remain unreadable; their errors are never projected.
 
 For an authorized daily calendar, select `worker_daily_utc: "00:00"` and a positive
 `worker_cadence_grace_seconds` (at most 86400). After that grace window, a worker
-receipt whose `started_ns` predates the expected invocation reports stale with a
-missed-invocation summary. Receipt updates alone cannot hide a missing run.
+receipt whose `started_ns` predates the expected invocation reports stale. Its
+summary says what was measured, that no run started at the expected daily time,
+and names no cause. Receipt updates alone cannot hide a missing run. A run that
+stopped without finishing and also missed the day's start says both. This is the
+notice that covers a worker timer that was switched off or lost: the observer
+does not read the timer, so a stopped timer shows up at the first expected run
+that does not happen, at most a day plus `worker_cadence_grace_seconds` later.
+Capture resumes from its cursor, so the delay loses nothing.
 These cadence fields join the immutable observer binding. This selects observation
 policy only; it installs no HMK timer and initiates no recovery or paid request.
 
@@ -247,7 +292,11 @@ Reconcile later external sends before any action. Producer journals stay intact.
 Releases come only from `alerts-YYYY.MM.DD.N` tags on main. `scripts/alerts_release.py`
 builds one immutable directory per tag under the operator releases root (the
 tag's `scripts/`, optionally the core executable built from the same tag with
-`--cargo`, and `release.json` with the commit and every file's SHA256), then
+`--cargo`, and `release.json` with the commit and every file's SHA256). When no
+core input changed since a built release (only `scripts/`, `tests/`, `docs/`,
+`deploy/` or `.github/`), `--core-from TAG` instead copies that release's
+verified core executable and records its tag, commit and SHA256 under
+`core_from`, so a script-only release needs no new Rust build. Then
 `select` moves `current` (keeping `previous`) under a release lock. Each
 `--check-unit` runs once (a finite observer) or is restarted (the core) after the
 switch; a failed check restores the previous release. `rollback` swaps back,
@@ -344,16 +393,19 @@ read-only SQLite. An empty eligible corpus may have no vectors. This check does
 not certify full historical index coverage. Rebind and reverify the command
 when the worker's runtime or profile path changes.
 
-The observer samples at most once per five minutes with a 15-second command
+The observer samples at most once per five minutes with a 45-second command
 deadline. It retains one private sample and uses the existing durable incident
-publisher. Repeated failures keep the same incident. A passing live probe moves
+publisher. One missed sample is retained as unhealthy and opens no incident,
+because a loaded host can miss a deadline; a second consecutive miss opens it,
+dated from the first. Repeated failures keep the same incident. A passing live probe moves
 that incident to resolved. The worker's indexing and backup alerts stay separate
 and require their own producer evidence. The probe never submits memory text,
 runs capture or backfill, or selects a provider. Explicitly bound external
 embedding spaces use one synthetic request per mode at this cadence.
 
 Use a bounded transient service for a memory-heavy local encoder. Size it from
-the measured peak and enforce a deadline shorter than the enclosing command.
+the measured peak and enforce a deadline shorter than the enclosing command,
+such as `RuntimeMaxSec=40s`, measured while the host is loaded.
 Keep the preexisting observer's own memory cap. If a binding is intentionally
 retired, retire its observation through the existing owner control before
 removing its configuration. Preserve the observer journal, publisher state and
@@ -394,8 +446,9 @@ per body. Its operator-selected command accepts only a closed
 `dm.monitor.dmk-lifecycle/v1` response. The supplied
 `scripts/dmk_lifecycle_probe.py` uses the existing preventive SysOps transport,
 validates its inventory, and reads only the selected timer, worker, profile
-and bounded worker receipt. It never opens a conversation, reads the memory
-store, starts a worker or invokes a provider. Use the receiving systemd scope
+and bounded worker receipt. For paired review it also reads which native
+thread the enrolled conversation's latest turn used. It never reads
+conversation text or the memory store, starts a worker or invokes a provider. Use the receiving systemd scope
 and a private operator-owned SysOps inventory. Extend the current observer
 binding through `--extend-to` so existing incident revisions are preserved.
 
@@ -419,8 +472,57 @@ actual timer trigger against the service start, fresh matching capture and
 review receipts, and evidence of an eligible classified page. An enrollment,
 a manually prepared receipt, or the first empty scheduled run cannot clear a
 review gap. A subsequent quiet cycle may retain an earlier classified packet as
-qualification. When that worker selects periodic backups, its same-cycle
-receipt must also report current protection and at least one verified baseline.
+qualification. Having no new dialogue is normal: a caught-up, fully captured
+cycle with no eligible input is healthy when the probe can also verify the
+paired source. For that, the paired profile's `conversation_db` registry must
+show the person's latest turn in the enrolled conversation on a captured native thread:
+the bound Codex thread (`binding.json` `selected_session_id`) or a Claude
+session the owner explicitly selected with `paired_sleep.py select-claude`
+(the session ids in the paired state's `claude-binding.json`). A latest turn on
+any other native thread, for example after the general conversation moved to
+another harness without a selection, is `dmk_review_source_moved` (error):
+paired review reads only captured threads, so new dialogue is not reviewed. It
+applies even when earlier packets were classified. A fresh paired or worker
+receipt blocked with DMK's `native_source_unselected` reason maps to the same
+error. A review that is only slow (`dmk_review_cycle_limited`, warning) never
+hides this: the probe looks at the source first.
+
+The probe also compares dates. When a completed turn of the person has waited more than 25
+hours since it ended with no capture after it, the state is
+`dmk_review_nothing_new` (error). For a worker without a paired profile,
+`--conversation-db` names the body's conversation store and all its completed
+turns of the person are compared. A comparison that cannot be made is
+`dmk_review_source_unreadable` (error), and one that nobody configured is
+`dmk_review_source_not_compared` (warning): neither clears a gap, and nothing
+reads as healthy or slow without a comparison. An enrolled conversation
+that is not in the store is unreadable, not quiet. The one exception is a capture
+paused on purpose, whose work was handed over. An answer that the new
+core gave and the Gateway only wrote down is not counted, by the mark that the
+Gateway leaves with it (`newcore-turn:` in its native messages). A turn is the person's
+when the Gateway linked a message to it (`conversation_inputs`, `incoming_updates`, or
+an instruction in `interaction_instructions` that no other session wrote): an internal
+notice runs on the same account and has none, so a conversation where only notices ran
+is quiet. A message added while a notice runs is linked too. The probe asks whether the
+link exists and reads no message. A store that keeps none of these tables is unreadable,
+and so is one where the author of a linked instruction cannot be told.
+A linked message that the capture excludes, or activity of a conversation outside its
+selection, can still show this state.
+
+The service delivers once per incident and state. So an error of this review
+that begins while another notice is open closes that notice, saying that it is
+replaced and nothing recovered, and opens its own incident. It begins when it was
+not seen since the last healthy review, nor in the last 25 hours: a state that
+repeats, or that shows only while the daily run is in progress, is delivered once.
+These gap states belong to the retired capture path and leave with its
+worker when the last body moves to the new core; the DMK conversation owns that
+retirement.
+
+A profile that names a registry whose source cannot be verified is
+`dmk_review_source_unreadable` too, whatever earlier cycles reviewed. A profile that
+names none keeps the `dmk_review_no_eligible_input` warning on a quiet cycle.
+The probe never creates journal files in the owner store. When that worker selects periodic
+backups, its same-cycle receipt must also report current protection and at
+least one verified baseline.
 The same positive paired evidence is required when an existing supervised
 worker configures a separate paired review. Its earlier broad-scope receipts
 cannot qualify the newly selected conversation. These operational checks do

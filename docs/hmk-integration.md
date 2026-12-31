@@ -46,8 +46,10 @@ projection, even when HMK has not created the operational outbox. It never
 initializes that source state. A failed launcher before its first receipt remains
 an actionable worker failure.
 
-Exit 0 and fresh idle/pending state do not mean worker death. Exit 2 and pending
-state preserve the processing incident while observation remains available.
+A run systemd counted as success (any exit status it declares successful, such as
+2 for "work remains") and fresh idle/pending state do not mean worker death. Exit 2
+counted as a failure with pending state preserves the processing incident while
+observation remains available.
 Launch failure, signal death, stalled running receipts, overdue/unreadable state
 and observer/service outage remain explicit. Systemd may discard successful
 oneshot metadata; the fresh HMK receipt is still required. A timer alone proves

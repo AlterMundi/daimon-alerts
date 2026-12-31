@@ -26,6 +26,12 @@ Add only explicitly selected targets to an owner-private observer config:
   reports route/service unavailability without guessing whether the host, VPN or
   application caused it. This is external endpoint coverage, separate from the
   receiving host's native runtime/memory observations and provider acceptance.
+- `kind: home_catalog` with the loopback `base_url` of a Daimon Home reads its
+  public `/catalog.json` and requires a non-empty list of entries with an id. It
+  goes beside the Home's `unit` check: on 2026-12-30 an overwritten index made
+  every publication answer 404 for 13 minutes while the unit stayed active. Only
+  the presence of entries is observed; no title, link or content is retained.
+  Select it for a Home that has public entries.
 - `kind: provider_auth`, with a fixed operator-owned `command`, accepts only
   `dm.monitor.provider-auth/v1` and the closed states `healthy`,
   `provider_login_required`, or `provider_unavailable`. The command is bounded
@@ -285,8 +291,17 @@ existing target, authority and journal, then invoke the selected monitor with
 `--config OLD --extend-to NEW`. It drains retained exact publications before
 atomically recording the binding extension; exact retries use that receipt.
 Select NEW only after acknowledgment. History and pending work are preserved;
-this does not install another timer or authorize automatic repair. The existing
-16-target limit and bounded32extension receipts apply.
+this does not install another timer or authorize automatic repair. An
+observer accepts 16 targets of any kind. Some kinds make room for themselves
+beyond those, each up to its own bound: 12 `unit`, 12 `scheduled_job`, and the
+Gateway, application, DMK, profile and attention checks (`Monitor.validate`
+holds the numbers). A thirteenth of a kind takes one of the 16. The last 32
+extension receipts are kept.
+
+To remove a check whose service was retired, prepare NEW without that target and
+use `--config OLD --retire-to NEW`. It closes the incident of that check only,
+keeps every other one as it is, and its retry sends nothing. It says nothing of
+the health of what replaced the service: that has its own check or observer.
 
 
 ## Local Matrix capability and listener health
@@ -313,8 +328,8 @@ public health endpoints from the receiving observer host. Its fields are exactly
 `id`, `resource_ref`, `kind` and `endpoints`, plus optional boolean `enabled`; each endpoint has only an opaque
 `id` and its complete HTTPS `url` ending in `/health`. Credentials, query strings,
 fragments, duplicate endpoints and unbounded lists are refused. The total across
-all such groups in one observer is at most four; the existing 16-target limit
-is unchanged. Configuration is an owner selection, not a remotely supplied URL.
+all such groups in one observer is at most four, and each group takes one of
+the 16 places of any kind. Configuration is an owner selection, not a remotely supplied URL.
 
 The group performs only the existing bounded JSON GET with TLS verification,
 no redirect or proxy, no authentication cookies and no model/browser operation.

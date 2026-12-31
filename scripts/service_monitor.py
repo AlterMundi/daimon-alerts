@@ -31,13 +31,13 @@ def local_url(value):
         raise ValueError('explicit loopback base required')
 
 
-def read_json(url, payload=None):
+def read_json(url, payload=None, limit=65536):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     request = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                                      headers={'Content-Type': 'application/json'})
     with opener.open(request, timeout=3) as response:
-        raw = response.read(65537)
-    if len(raw) > 65536:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError('bounded health response required')
     return json.loads(raw)
 
@@ -134,8 +134,13 @@ DMK_LIFECYCLE_STATES = {
     'healthy', 'observation_unreadable', 'dmk_review_not_scheduled',
     'dmk_review_unconfirmed', 'dmk_review_incomplete', 'dmk_review_source_context_limited',
     'dmk_review_sleep_blocked', 'dmk_review_dispatch_unresolved',
-    'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
+    'dmk_review_no_eligible_input', 'dmk_review_cycle_limited', 'dmk_review_source_moved', 'dmk_review_nothing_new',
+    'dmk_review_source_unreadable', 'dmk_review_source_not_compared',
 }
+
+
+# An error state not seen for this long begins again: one daily cycle and an hour.
+DMK_ERROR_EPISODE_SECONDS = 90000
 
 
 PROFILE_RENEWAL_STATES = {
@@ -352,6 +357,16 @@ def probe(target):
             return 'healthy' if isinstance(value, dict) and value.get('ok') is True else 'health_unavailable'
         except (OSError, ValueError, TypeError):
             return 'health_unavailable'
+    if target['kind'] == 'home_catalog':
+        # A running Home whose index lost its list answers 404 to every
+        # publication. Only the presence of entries is read, never their content.
+        try:
+            value = read_json(target['base_url'].rstrip('/') + '/catalog.json', limit=4 * 1024 * 1024)
+            return ('healthy' if isinstance(value, list) and value
+                    and all(isinstance(e, dict) and isinstance(e.get('id'), str) for e in value)
+                    else 'health_unavailable')
+        except (OSError, ValueError, TypeError):
+            return 'health_unavailable'
     if target['kind'] == 'enrollment_registry':
         return target.get('_registry_state', 'observation_unreadable')
     if target['kind'] == 'incus_native':
@@ -538,9 +553,12 @@ class Monitor:
         # One supervised unit per embodiment body: a host with several bodies
         # needs each body's own liveness, so allow up to 12 more unit checks.
         unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 12)
+        # A stopped timer is heard only by the check of its own job.
+        scheduled_checks = min(sum(t.get('kind') == 'scheduled_job' for t in targets), 12)
         if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
                 or not 1 <= len(targets) <= (16 + gateway_checks + app_checks + dmk_checks
-                                             + attention_checks + profile_checks + unit_checks)
+                                             + attention_checks + profile_checks + unit_checks
+                                             + scheduled_checks)
                 or len({t['id'] for t in targets}) != len(targets)):
             raise ValueError('bounded unique target selection required')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
@@ -565,7 +583,7 @@ class Monitor:
                         or any(not re.fullmatch(r'https://[a-z0-9-]{1,63}\.dmn\.homes', origin)
                                for origin in command[2:])):
                     raise ValueError('select one owning Conversation access probe and fixed Home roster')
-            elif target['kind'] in ('webbridge', 'http_health'):
+            elif target['kind'] in ('webbridge', 'http_health', 'home_catalog'):
                 local_url(target['base_url'])
             elif target['kind']=='https_health_group':
                 entries=target.get('endpoints')
@@ -664,7 +682,9 @@ class Monitor:
                              'CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY, content TEXT);'
                              'CREATE TABLE IF NOT EXISTS runtime_counters(id TEXT PRIMARY KEY, content TEXT);'
                              'CREATE TABLE IF NOT EXISTS status(value TEXT);'
-                             'CREATE TABLE IF NOT EXISTS memory_recovery(id TEXT PRIMARY KEY, since INTEGER, sampled INTEGER);')
+                             'CREATE TABLE IF NOT EXISTS memory_recovery(id TEXT PRIMARY KEY, since INTEGER, sampled INTEGER);'
+                             'CREATE TABLE IF NOT EXISTS lifecycle_errors('
+                             'target TEXT, reason TEXT, seen INTEGER, PRIMARY KEY(target,reason));')
         binding = binding_digest(config)
         prior = self.db.execute('SELECT value FROM binding').fetchone()
         if prior and prior[0] != binding:
@@ -741,8 +761,11 @@ class Monitor:
         self.config = replacement
         return dict(refreshed_code=changed, receiving_health_verified=False, incidents_changed=False)
 
-    def relocate(self, replacement, now=None, *, reader_only=False):
-        """Reconcile an explicit physical move, preserving exact pending revisions."""
+    def relocate(self, replacement, now=None, *, reader_only=False, retire=False):
+        """Reconcile an explicit physical move, preserving exact pending revisions.
+
+        `retire` removes fixed targets instead of moving them: what they watched is gone.
+        """
         self.validate(replacement)
         if {k:v for k,v in self.config.items() if k != 'targets'} != {
                 k:v for k,v in replacement.items() if k != 'targets'}:
@@ -750,11 +773,18 @@ class Monitor:
         old = {t['id']:t for t in self.config['targets']}
         new = {t['id']:t for t in replacement['targets']}
         memory_kinds = {'host_memory', 'cgroup_memory'}
-        if (old.keys() != new.keys() or any((old[k]['kind'] != new[k]['kind']
+        if retire:
+            changed = [k for k in old if k not in new]
+            if not changed or any(old.get(k) != v for k,v in new.items()):
+                raise ValueError('retirement only removes targets, never adds or changes one')
+            if any(old[k]['kind'] == 'enrollment_registry' for k in changed):
+                raise ValueError('an enrollment registry is retired one enrollment at a time')
+        elif (old.keys() != new.keys() or any((old[k]['kind'] != new[k]['kind']
                 and {old[k]['kind'],new[k]['kind']} != memory_kinds)
                 or old[k]['kind'] == 'enrollment_registry' for k in old)):
             raise ValueError('relocation preserves fixed probe identities and kinds')
-        changed = [k for k in old if old[k] != new[k]]
+        else:
+            changed = [k for k in old if old[k] != new[k]]
         if not changed:
             raise ValueError('explicit changed placement required')
         if reader_only:
@@ -795,8 +825,8 @@ class Monitor:
                     raise ValueError('relocation cannot rewrite incident provenance')
                 value.update(revision=value['revision']+1, updated_at=max(now, value['updated_at']),
                              processing_state='resolved', severity='info',
-                             summary=key+': old placement observation retired.',
-                             action='Physical relocation retired this observation. Receiving health must be observed separately; source work and incident history remain retained.')
+                             summary=key+(': observation retired.' if retire else ': old placement observation retired.'),
+                             action='The operator removed this check because what it watched was retired. This closes the check only; it says nothing of the health of what replaced it.' if retire else 'Physical relocation retired this observation. Receiving health must be observed separately; source work and incident history remain retained.')
                 raw = json.dumps(value, sort_keys=True)
                 self.db.execute('UPDATE incidents SET content=? WHERE id=?', (raw,key))
                 self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
@@ -817,6 +847,8 @@ class Monitor:
                     history['previous_memory_recovery'][key] = list(row)
                 self.db.execute('DELETE FROM runtime_counters WHERE id=?', (key,))
                 self.db.execute('DELETE FROM memory_recovery WHERE id=?', (key,))
+                if retire:
+                    self.db.execute('DELETE FROM lifecycle_errors WHERE target=?', (key,))
             self.db.execute('INSERT INTO relocations(prior,selected,content) VALUES(?,?,?)',
                             (prior,selected,json.dumps(history,sort_keys=True)))
             # Bounded local placement/counter audit; published incident history
@@ -824,7 +856,7 @@ class Monitor:
             self.db.execute('DELETE FROM relocations WHERE seq NOT IN (SELECT seq FROM relocations ORDER BY seq DESC LIMIT 32)')
             self.db.execute('UPDATE binding SET value=? WHERE value=?', (selected,prior))
         self.config = replacement
-        return dict(relocated_targets=changed, receiving_health_verified=False)
+        return {'retired_targets' if retire else 'relocated_targets': changed, 'receiving_health_verified': False}
 
     def close(self):
         self.db.close(); self.lock.close()
@@ -1034,6 +1066,9 @@ class Monitor:
                 os.close(fd)
         return report
 
+    def mark_lifecycle_error(self, target, reason, now):
+        self.db.execute('INSERT OR REPLACE INTO lifecycle_errors VALUES(?,?,?)', (target, reason, now))
+
     def transition(self, target, reason, now):
         identifier(target['id'])
         if reason not in REASONS:
@@ -1054,7 +1089,12 @@ class Monitor:
                 'dmk_review_source_context_limited': 'daily memory review needs more source context than configured',
                 'dmk_review_sleep_blocked': 'memory consolidation is blocked',
                 'dmk_review_dispatch_unresolved': 'daily memory review is waiting for confirmation of an earlier request',
-                'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input. Memory review still needs verification',
+                'dmk_review_no_eligible_input': 'daily cycle completed with no eligible input, but its paired conversation source could not be verified',
+                'dmk_review_source_moved': 'the paired conversation now runs on a native thread the daily memory review does not capture',
+                'observation_unreadable': 'the evidence of the daily memory review could not be read',
+                'dmk_review_source_unreadable': 'the captures, the conversation store or its selected sessions could not be read, so it is not known whether anything new is captured',
+                'dmk_review_source_not_compared': 'the daily review ran, but no conversation store is named to check that new turns are captured',
+                'dmk_review_nothing_new': 'nothing new was captured for more than a day while the conversation went on',
                 'dmk_review_cycle_limited': 'daily cycle reached its configured work limit. Review will continue on the next scheduled cycle',
             }.get(reason, 'daily memory review could not be verified') + '.'
         if target['kind'] == 'gateway_supervision':
@@ -1100,11 +1140,32 @@ class Monitor:
                     summary = previous
         severity = 'warning' if reason in ('memory_reclaim_pressure', 'native_restarted',
                                             'dmk_review_no_eligible_input', 'dmk_review_cycle_limited',
+                                            'dmk_review_source_not_compared',
                                             'admission_renew_exhausted') else 'error'
+        # The service delivers once per incident and state, so an error that begins
+        # while another notice is open needs its own incident to reach anybody. It
+        # begins when it was not seen since the last healthy review, nor in the last
+        # day: a daily run in progress or a repeated state sends nothing again.
+        lifecycle = target['kind'] == 'dmk_lifecycle'
+        failing = lifecycle and active and severity == 'error'
+        replaced = None
+        if failing:
+            seen = self.db.execute('SELECT seen FROM lifecycle_errors WHERE target=? AND reason=?',
+                                   (target['id'], reason)).fetchone()
+            begins = seen is None or now - seen[0] > DMK_ERROR_EPISODE_SECONDS
+            if begins and prior and prior['processing_state'] == 'open':
+                replaced = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
+                                processing_state='resolved', severity='info',
+                                summary=target['id'] + ': this notice is replaced by a new one. '
+                                                       'The memory review has not recovered.')
+                prior = None
         if prior and prior['processing_state'] == 'open':
             # Renew a verified unchanged condition at most once per minute.
             # Keeping the state open preserves the existing delivery intent.
             if active and prior['summary'] == summary and now - prior['updated_at'] < 60:
+                if failing:
+                    with self.db:
+                        self.mark_lifecycle_error(target['id'], reason, now)
                 return
             value = dict(prior, revision=prior['revision'] + 1, updated_at=max(now, prior['updated_at']),
                          summary=summary, processing_state='open' if active else 'resolved',
@@ -1139,6 +1200,14 @@ class Monitor:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO incidents VALUES(?,?)', (target['id'], raw))
             self.db.execute('INSERT INTO outbox(content) VALUES(?)', (raw,))
+            if replaced:
+                # In the same transaction, and after the new one: a cut never
+                # leaves the closed notice alone.
+                self.db.execute('INSERT INTO outbox(content) VALUES(?)', (json.dumps(replaced, sort_keys=True),))
+            if failing:
+                self.mark_lifecycle_error(target['id'], reason, now)
+            elif lifecycle and not active:
+                self.db.execute('DELETE FROM lifecycle_errors WHERE target=?', (target['id'],))
             if (active and value['revision'] == 1 and target['kind'] == 'unit'
                     and 'receiving_command' in target):
                 self.db.execute(
@@ -1386,7 +1455,7 @@ def refresh_code_monitor(config, replacement, client=None):
             monitor.close()
 
 
-def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=False):
+def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=False, retire=False):
     """Resume the same move after an acknowledged binding switch or lost reply."""
     if {k:v for k,v in config.items() if k != 'targets'} != {
             k:v for k,v in replacement.items() if k != 'targets'}:
@@ -1403,7 +1472,7 @@ def relocate_monitor(config, replacement, client=None, now=None, *, reader_only=
                     or bool(json.loads(row[2]).get('reader_only',False)) != reader_only):
                 raise ValueError('retained relocation receipt required')
             return dict(already_relocated=True, receiving_health_verified=False, reader_only=reader_only)
-        return monitor.relocate(replacement, now=now, reader_only=reader_only)
+        return monitor.relocate(replacement, now=now, reader_only=reader_only, retire=retire)
     finally:
         if monitor:
             monitor.close()
@@ -1445,6 +1514,8 @@ def main():
                         help='Select the same adapters from another installed release, preserving every observation')
     action.add_argument('--retire-remote',metavar='NAME',
                         help='Retire one remote availability record, preserving exact pending publications')
+    action.add_argument('--retire-to', type=Path, metavar='PRIVATE_CONFIG',
+                        help='Explicitly remove targets whose service was retired, closing only their own incidents')
     action.add_argument('--extend-to', type=Path, metavar='PRIVATE_CONFIG',
                         help='Explicitly add targets, preserving current observations and authority')
     args = parser.parse_args()
@@ -1460,6 +1531,9 @@ def main():
             return 0
         if args.extend_to:
             print(json.dumps(extend_monitor(config, json.loads(private_text(args.extend_to)))))
+            return 0
+        if args.retire_to:
+            print(json.dumps(relocate_monitor(config, json.loads(private_text(args.retire_to)),retire=True)))
             return 0
         if args.relocate_to:
             print(json.dumps(relocate_monitor(config, json.loads(private_text(args.relocate_to)))))

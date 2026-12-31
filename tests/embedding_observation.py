@@ -26,15 +26,21 @@ class EmbeddingObservation(unittest.TestCase):
                 probe.side_effect = [
                     subprocess.CompletedProcess([], 1),
                     subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 1),
                     subprocess.CompletedProcess([], 0),
-                    subprocess.TimeoutExpired([], 15),
+                    subprocess.TimeoutExpired([], 45),
+                    subprocess.TimeoutExpired([], 45),
                 ]
+                clock.return_value = 700
+                observer.embedding_incident()
+                self.assertEqual(publications, [])
                 clock.return_value = 1000
                 observer.embedding_incident()
                 original = publications[-1]
+                self.assertEqual(original["source_at"], 700)
                 clock.return_value = 1299
                 observer.embedding_incident()
-                self.assertEqual(probe.call_count, 1)
+                self.assertEqual(probe.call_count, 2)
                 clock.return_value = 1300
                 observer.embedding_incident()
                 self.assertEqual(publications[-1], original)
@@ -44,12 +50,34 @@ class EmbeddingObservation(unittest.TestCase):
                 self.assertEqual(publications[-1]["incident_id"], original["incident_id"])
                 clock.return_value = 1900
                 observer.embedding_incident()
+                self.assertEqual(publications[-1]["processing_state"], "resolved")
+                clock.return_value = 2200
+                observer.embedding_incident()
                 self.assertEqual(publications[-1]["processing_state"], "open")
                 self.assertNotEqual(publications[-1]["incident_id"], original["incident_id"])
                 sample = json.loads((observer.state / "embedding-probe.json").read_text())
-                self.assertEqual(sample["checked_at"], 1900)
+                self.assertEqual(sample["checked_at"], 2200)
                 self.assertFalse(sample["healthy"])
 
+    def test_isolated_misses_open_nothing(self):
+        with TemporaryDirectory() as directory:
+            observer = object.__new__(Observer)
+            observer.state = Path(directory)
+            observer.embedding_probe = ["/test/probe"]
+            observer.named_embedding_probes = {}
+            observer.config = {"observer_id": "dmk-test"}
+            publications = []
+            observer.project = publications.append
+            with patch("observer.subprocess.run") as probe, patch("observer.time.time") as clock:
+                miss = subprocess.TimeoutExpired([], 45)
+                passed = subprocess.CompletedProcess([], 0)
+                probe.side_effect = [miss, passed, miss, passed]
+                for step, healthy in enumerate((False, True, False, True)):
+                    clock.return_value = 1000 + 300 * step
+                    observer.embedding_incident()
+                    sample = json.loads((observer.state / "embedding-probe.json").read_text())
+                    self.assertEqual(sample["healthy"], healthy)
+            self.assertEqual(publications, [])
 
     def test_manual_receiver_is_reported_independently(self):
         with TemporaryDirectory() as directory:
@@ -61,7 +89,10 @@ class EmbeddingObservation(unittest.TestCase):
             publications = []
             observer.project = lambda value: publications.append(dict(value))
             with patch("observer.subprocess.run") as probe, patch("observer.time.time") as clock:
-                probe.side_effect = [subprocess.CompletedProcess([], status) for status in (0, 2, 0, 0)]
+                probe.side_effect = [subprocess.CompletedProcess([], status) for status in (0, 2, 0, 2, 0, 0)]
+                clock.return_value = 700
+                observer.embedding_incident()
+                self.assertEqual(publications, [])
                 clock.return_value = 1000
                 observer.embedding_incident()
                 incident = publications[-1]

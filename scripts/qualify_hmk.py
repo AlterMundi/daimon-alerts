@@ -68,7 +68,10 @@ def main():
         source=con.execute('SELECT delta FROM revisions ORDER BY id LIMIT 1').fetchone()[0]
     with memory.connect() as con: chapters=con.execute('SELECT COUNT(*) FROM chapters').fetchone()[0]
     # A finite producer receipt, explicitly not a heartbeat or live worker proof.
-    worker=dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending' if not status['healthy'] else 'idle')
+    opened=[r for r in status['alerts'] if r['state']=='open']
+    capture=dict(state='idle') if status['healthy'] else dict(state='pending',alert_id=str(opened[0].get('alert_id') or opened[0].get('id')))
+    worker=dict(schema='hmk.worker-status/v1',updated_ns=time.time_ns(),state='pending' if not status['healthy'] else 'idle',
+                phases={'capture':capture})  # a finished run always reports its phases
     (state/'worker-status.json').write_text(json.dumps(worker))
     receipt=dict(schema='daimon-alerts.fictional-hmk-qualification/v1',operation=args.operation,processing_result=result.get('state') if result else None,source_preserved=source==raw,source_sha256=hashlib.sha256(source).hexdigest(),chapters=chapters,open_incidents=sum(row['state']=='open' for row in status['alerts']),producer_notice_states=[row['delivery'] for row in status['alerts']],real_provider_used=False)
     encoded=json.dumps(receipt,indent=2)+'\n'
