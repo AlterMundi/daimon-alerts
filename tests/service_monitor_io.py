@@ -1351,9 +1351,14 @@ class Service:
     """The service's client: it accepts everything, or it is down."""
     down = False
 
+    def __init__(self):
+        self.taken = []
+
     def call(self, _method, _route, value=None):
         if self.down:
             raise Unavailable()
+        if 'incident_id' in (value or {}):
+            self.taken.append(value)
         return dict(value or {})
 
 
@@ -1389,13 +1394,27 @@ class Calm(unittest.TestCase):
         row = self.monitor.db.execute('SELECT content FROM incidents WHERE id=?', (target,)).fetchone()
         return bool(row) and json.loads(row[0])['processing_state'] == 'open'
 
-    def test_settled_states_are_read_every_five_minutes(self):
-        self.states['dmk-lifecycle'] = 'dmk_review_unconfirmed'
+    def test_healthy_states_are_read_every_five_minutes(self):
         self.passes(0, 600)
-        # Also a lasting failure: an hour of it is twelve reads, not 120.
         self.assertEqual(self.passes(600, 4200), {
             'dmk-lifecycle': 12, 'profile-renewal': 12, 'provider-auth': 12, 'attention': 120})
-        self.assertTrue(self.open('dmk-lifecycle'))
+
+    def test_a_lasting_failure_stays_fresh_and_ends_as_the_same_incident(self):
+        # A warning, an error and an unreadable state, with passes that come late.
+        self.states.update({'dmk-lifecycle': 'dmk_review_cycle_limited', 'provider-auth': 'provider_unavailable',
+                            'profile-renewal': 'observation_unreadable'})
+        self.passes(0, 7200, step=37)
+        for target in ('dmk-lifecycle', 'provider-auth', 'profile-renewal'):
+            told = [v for v in self.client.taken if v['operation_id'] == 'service-' + target]
+            times = [v['updated_at'] for v in told]
+            self.assertLess(max(b - a for a, b in zip(times, times[1:])), 120)
+            self.assertGreater(times[-1], 7000)
+            self.states[target] = 'healthy'
+        self.passes(7200, 7320)
+        for target in ('dmk-lifecycle', 'provider-auth', 'profile-renewal'):
+            told = [v for v in self.client.taken if v['operation_id'] == 'service-' + target]
+            self.assertEqual(len({v['incident_id'] for v in told}), 1)
+            self.assertEqual(told[-1]['processing_state'], 'resolved')
 
     def test_a_change_is_told_within_five_minutes_and_then_followed_closely(self):
         self.passes(0, 1200)
@@ -1412,11 +1431,11 @@ class Calm(unittest.TestCase):
         self.passes(0, 630)
         before = self.monitor.db.execute('SELECT content FROM incidents').fetchall()
         read = {row['id']: row for row in self.result['targets']}['dmk-lifecycle']['read_at']
-        self.assertEqual(self.passes(630, read + 300)['dmk-lifecycle'], 0)
+        self.assertEqual(self.passes(read + 30, read + 60)['dmk-lifecycle'], 0)
         row = {row['id']: row for row in self.result['targets']}['dmk-lifecycle']
         self.assertEqual(row, {'id': 'dmk-lifecycle', 'state': 'dmk_review_unconfirmed', 'read_at': read})
         self.assertEqual(self.monitor.db.execute('SELECT content FROM incidents').fetchall(), before)
-        self.assertEqual(self.passes(read + 300, read + 330)['dmk-lifecycle'], 1)
+        self.assertEqual(self.passes(read + 60, read + 90)['dmk-lifecycle'], 1)
 
     def test_a_read_that_could_not_be_told_is_made_again(self):
         self.passes(0, 1200)
