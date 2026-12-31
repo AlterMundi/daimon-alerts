@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -223,26 +224,43 @@ def unit_run(unit, timeout):
     def fresh(props):
         return props.get('InvocationID') and props['InvocationID'] != before.get('InvocationID')
 
+    def well(props):
+        # ExecMainCode 1 is CLD_EXITED: the process ended by itself.
+        return (props.get('ActiveState'), props.get('Result'), props.get('ExecMainCode'),
+                props.get('ExecMainStatus')) == ('inactive', 'success', '1', '0')
+
     try:
         before = props = show()
         if before.get('Type') == 'oneshot':
-            starts, deadline = 0, time.monotonic() + timeout
+            old, ended = before.get('InvocationID'), ('inactive', 'failed')
+            # A start may only join a run that was already going: that one began
+            # before the switch, so once it is seen to end well one more follows.
+            joined = bool(old) and before.get('ActiveState') not in ended
+            following, deadline = None, time.monotonic() + timeout
+            start = True
             while time.monotonic() < deadline:
-                if fresh(props) and props.get('ActiveState') in ('inactive', 'failed'):
-                    # ExecMainCode 1 is CLD_EXITED: the process ended by itself.
-                    return (props['ActiveState'], props.get('Result'), props.get('ExecMainCode'),
-                            props.get('ExecMainStatus')) == ('inactive', 'success', '1', '0'), props
-                if fresh(props):
-                    time.sleep(1)  # The new run is still going.
-                elif starts < 2:
-                    # The first start may only join a run that was already going.
-                    starts += 1
+                if start:
+                    start = False
                     code = systemctl('start', unit).returncode
+                    props = show()
                     if code:
-                        return False, dict(show(), error=f'systemctl start exit {code}')
+                        return False, dict(props, error=f'systemctl start exit {code}')
                 else:
+                    time.sleep(1)
+                    props = show()
+                if not following and fresh(props):
+                    following = props['InvocationID']
+                if following:
+                    if props.get('InvocationID') != following:
+                        return False, dict(props, error=f'the end of run {following} was not seen')
+                    if props.get('ActiveState') in ended:
+                        return well(props), props
+                elif not joined or props.get('InvocationID') != old:
                     return False, dict(props, error='the unit did not run')
-                props = show()
+                elif props.get('ActiveState') in ended:
+                    if not well(props):
+                        return False, dict(props, error='the run already going failed')
+                    joined, start = False, True
             return False, dict(props, error='the unit did not end in time')
         code = systemctl('restart', unit).returncode
         props = show()
@@ -261,9 +279,26 @@ def unit_run(unit, timeout):
         return False, dict(error=type(error).__name__)
 
 
+@contextlib.contextmanager
+def ending_recorded():
+    """Let an ordinary termination unwind, so the switch records how it ended."""
+    def end(number, frame):
+        for each in ours:
+            signal.signal(each, signal.SIG_IGN)
+        raise SystemExit(128 + number)
+
+    ours = (signal.SIGTERM, signal.SIGHUP)
+    before = [signal.signal(each, end) for each in ours]
+    try:
+        yield
+    finally:
+        for each, handler in zip(ours, before):
+            signal.signal(each, handler)
+
+
 def select(args):
     target = release_dir(args.releases, args.tag)
-    with locked(args.releases):
+    with locked(args.releases), ending_recorded():
         meta = verify(target)
         current = args.releases / 'current'
         prior = current.resolve() if current.is_symlink() else None

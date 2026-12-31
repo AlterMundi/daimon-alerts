@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -193,6 +195,23 @@ class Releases(unittest.TestCase):
                              [('started', 2), ('interrupted', 2)])
             alerts_release.link(self.releases, 'current', self.releases/'alerts-2026.12.07.1')
 
+    def test_an_ordinary_termination_leaves_its_record_and_runs_no_more(self):
+        self.shape(1); self.shape(2)
+        self.pick(1, fails=False)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            handler, seen = signal.getsignal(number), []
+            def unit(name, timeout):
+                seen.append(name)
+                os.kill(os.getpid(), number)
+                return True, {}
+            with patch('alerts_release.unit_run', side_effect=unit), self.assertRaises(SystemExit) as end:
+                run('--releases', self.releases, 'select', 'alerts-2026.12.07.2',
+                    '--check-unit', 'one.service', '--check-unit', 'two.service')
+            self.assertEqual((end.exception.code, seen), (128 + number, ['one.service']))
+            self.assertEqual([e['outcome'] for e in self.log()[-2:]], ['started', 'interrupted'])
+            self.assertEqual(signal.getsignal(number), handler)
+            alerts_release.link(self.releases, 'current', self.releases/'alerts-2026.12.07.1')
+
     def unit(self, kind, shows, code=0):
         """Give unit_run these states of a unit, one per look; the last one stays.
 
@@ -223,9 +242,13 @@ class Releases(unittest.TestCase):
         for end, verdict in ((('b', 'inactive'), True), (('b', 'failed', 'exit-code', '1', '1'), False)):
             ok, props, orders = self.unit('oneshot', [('a', 'activating', 'success', '0', '0'), going, going, end])
             self.assertEqual((ok, props['ActiveState'], orders), (verdict, end[1], ['start']))
-        for shows in ([old], [old, going], [old, ('', 'inactive')], [old, ('b', 'inactive', 'success', '2', '0')],
-                      [old, ('b', 'inactive', 'success', '0', '0')]):
-            self.assertFalse(self.unit('oneshot', shows)[0], shows)
+        # The run that is followed is lost or replaced: another one never answers for it.
+        joined, lost, other = ('a', 'activating', 'success', '0', '0'), ('', 'inactive'), ('c', 'inactive')
+        for shows in ([old, lost, other], [joined, going, lost, other], [joined, going, other], [joined, lost, other],
+                      [joined, ('a', 'failed', 'exit-code', '1', '1'), other], [old], [old, going], [old, lost],
+                      [old, ('b', 'inactive', 'success', '2', '0')], [old, ('b', 'inactive', 'success', '0', '0')]):
+            ok, _, orders = self.unit('oneshot', shows)
+            self.assertEqual((ok, orders), (False, ['start']), shows)
         self.assertFalse(self.unit('oneshot', [old, ('b', 'inactive')], code=1)[0])
 
     def test_a_service_counts_only_when_it_was_restarted_and_stays(self):
