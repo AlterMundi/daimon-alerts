@@ -2,8 +2,8 @@
 
 Contract: `daimon-alerts/v1`, revision 1.1. Revision 1.1 is an additive minor
 revision of v1: the wire `schema` value stays `daimon-alerts/v1`, every v1 request
-remains valid and means the same, and receivers that never send `withheld` see
-no new values (see "Revision 1.1: withheld" below). All representations are UTF-8 JSON. The accompanying
+remains valid and means the same, and the only new value a
+consumer can read is the `withheld` delivery state (see "Revision 1.1: withheld" below). All representations are UTF-8 JSON. The accompanying
 JSON schemas freeze closed request/response objects. Unix times are integer
 seconds UTC; producer revision is a positive 64-bit integer. The service has no
 paid work, goal, model, provider-switch or processing-recovery endpoint.
@@ -83,10 +83,26 @@ response. A lost upsert response can safely be retried with identical content.
 ## Delivery and acknowledgment are independent
 
 The service creates one intent per incident state transition and configured
-scope/adapter, transactionally with acceptance. Repeated observations or revision
-changes within the same processing state create no new notices. Open and resolved
+scope/adapter, transactionally with acceptance. An open incident that becomes graver
+than every open intent it already has for that adapter gets one more, with its own
+ID and the projection of that moment, whatever became of the earlier ones: at most
+one per severity, so going up and down tells each height once. Other repeated
+observations or revision changes within the same processing state create no new
+notices. In the same transaction the service withholds the earlier open intent if
+nobody claimed it: `withheld` with no request and no receipt means that a graver one
+of the same incident replaced it, and at most one open intent per adapter waits. A
+claimed one is never changed. Open and resolved
 notices have distinct IDs. Receivers render the intent's captured projection so
 later revisions cannot turn a queued open notice into an unlabelled resolution.
+
+Every open intent counts as told at its severity, also a withheld one: the service
+makes no second one of that severity while the incident stays open. So a receiver
+closes an open intent without sending it only when it will never be due: the
+incident ended, or its captured severity is not one this receiver tells. When only
+the current severity is too low, the receiver leaves the intent pending, silent and
+unclaimed. If the incident rises again, that intent is sent then, with the grace
+still counted from its creation; it ends withheld if the incident ends, or if a
+graver one replaces it.
 
 ClaimInput has `request_id` only. The atomic first claim persists state `uncertain`
 and attempt ID BEFORE returning `dispatch_allowed: true`. Every later claim,
@@ -105,10 +121,11 @@ a retry. A new recovery protocol would require a separately versioned operation.
 
 ### Revision 1.1: withheld
 
-`withheld` is a final receipt outcome and delivery state for a notice the receiver
-deliberately decided not to send (for example a silent resolution, or an incident
-resolved within the receiver's grace period). It is not a failure: no external
-send was attempted. A withheld receipt is
+`withheld` is a final delivery state for a notice that was deliberately not sent. It
+is not a failure: no external send was attempted. It has two origins: the service
+replaced an unclaimed open intent with a graver one, with no request and no receipt;
+or a receiver decided not to send it (for example a silent resolution, or an incident
+resolved within the receiver's grace period) and says so in a receipt. That receipt is
 `{"request_id", "outcome": "withheld", "withheld_reason"}`; `withheld_reason` is
 required, is a bounded safe code matching `^[a-z][a-z0-9_]{0,63}$` (e.g.
 `resolution_silent`, `resolved_within_grace`, `already_resolved`,
@@ -129,11 +146,10 @@ no references) and records the real reason locally. Pre-1.1 `failed` receipts
 from such receivers remain accepted unchanged and are not backfilled.
 
 Compatibility: Status, Claim and existing responses keep their v1 shape. Only a
-delivery that actually received a `withheld` receipt carries the new state, so a
-consumer pinned to the v1 closed schema keeps working until some receiver sends
-`withheld`. Every consumer that reads deliveries or incidents (which embed
-deliveries) must adopt the revision 1.1 schema before any receiver starts
-sending `withheld`. Service storage migrates to SQLite `user_version` 2 on first
+delivery that a receiver or the service withheld carries the new state. The service
+does it by itself when an incident becomes graver, so every consumer that reads
+deliveries or incidents (which embed deliveries) must adopt the revision 1.1 schema,
+also where no receiver sends `withheld`. Service storage migrates to SQLite `user_version` 2 on first
 start (deliveries table rebuilt to admit `withheld`, rows and sequence
 preserved); a pre-1.1 binary refuses version 2, so the service is repaired
 forward: an older copy would forget later claims and allow a second send.

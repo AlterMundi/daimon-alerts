@@ -101,7 +101,8 @@ class StorageHTTP(unittest.TestCase):
             self.assertEqual(current['incident_id'], first['incident_id'])
             self.assertEqual(current['revision'], 2)
             m.tick(lambda _:CRITICAL)
-            self.assertEqual(len(self.pending()), 1)
+            # A disk that becomes critical is told again, with the state of that moment.
+            self.assertEqual([d['projection']['severity'] for d in self.pending()], ['critical'])
             def missing(_): raise OSError('private path must never leak')
             result = m.tick(missing)
             self.assertIsNone(result['targets'][0]['metrics'])

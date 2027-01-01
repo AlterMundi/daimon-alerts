@@ -231,20 +231,39 @@ impl Store {
         }
         let projection = serde_json::to_string(&value)?;
         tx.execute("INSERT INTO incidents(producer,incident,scope,state,projection,accepted_at) VALUES(?,?,?,?,?,?) ON CONFLICT(producer,incident) DO UPDATE SET state=excluded.state,projection=excluded.projection,accepted_at=excluded.accepted_at",params![producer,incident,value.receiving_scope,value.processing_state,projection,accepted])?;
-        if transition {
+        if transition || value.processing_state == "open" {
             for route in &self.config.routes {
                 if route.receiving_scope != value.receiving_scope {
                     continue;
                 }
-                let delivery = hash(
-                    serde_json::to_string(&(
-                        producer,
-                        incident,
-                        &value.processing_state,
-                        &route.adapter_id,
-                    ))?
-                    .as_bytes(),
-                );
+                let delivery = if transition {
+                    hash(
+                        serde_json::to_string(&(
+                            producer,
+                            incident,
+                            &value.processing_state,
+                            &route.adapter_id,
+                        ))?
+                        .as_bytes(),
+                    )
+                } else if Self::graver_than_told(tx, &value, &route.adapter_id)? {
+                    // The graver notice replaces one that nobody claimed yet, in
+                    // this transaction: at most one open notice waits. A claimed
+                    // one stays as it is.
+                    tx.execute("UPDATE deliveries SET state='withheld' WHERE producer=? AND incident=? AND adapter=? AND state='pending'",params![producer,incident,route.adapter_id])?;
+                    hash(
+                        serde_json::to_string(&(
+                            producer,
+                            incident,
+                            &value.processing_state,
+                            &route.adapter_id,
+                            &value.severity,
+                        ))?
+                        .as_bytes(),
+                    )
+                } else {
+                    continue;
+                };
                 tx.execute("INSERT INTO deliveries(id,producer,incident,scope,adapter,created_at,state,projection) VALUES(?,?,?,?,?,?,'pending',?)",params![delivery,producer,incident,value.receiving_scope,route.adapter_id,accepted,projection])?;
             }
         }
@@ -252,6 +271,26 @@ impl Store {
             if is_new { 201 } else { 200 },
             json!({"schema":SCHEMA,"producer_id":producer,"incident_id":incident,"revision":value.revision,"accepted_at":accepted,"idempotent":false}),
         ))
+    }
+    /// Whether an open incident is now graver than every open notice it already
+    /// has for this adapter. Comparing with all of them, and not with the last
+    /// revision, makes a severity that goes up and down tell each height once.
+    fn graver_than_told(
+        tx: &Transaction<'_>,
+        value: &IncidentInput,
+        adapter: &str,
+    ) -> Result<bool> {
+        let rank = |severity: &str| SEVERITIES.iter().position(|v| *v == severity);
+        let mut stmt = tx.prepare("SELECT json_extract(projection,'$.severity') FROM deliveries WHERE producer=? AND incident=? AND adapter=? AND json_extract(projection,'$.processing_state')='open'")?;
+        let told = stmt
+            .query_map(
+                params![value.producer_id, value.incident_id, adapter],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Without an open notice here the route came later: as before, it only
+        // hears of what begins after it.
+        Ok(!told.is_empty() && told.iter().all(|v| rank(&value.severity) > rank(v)))
     }
     fn prune(&self, tx: &Transaction<'_>) -> Result<()> {
         tx.execute("DELETE FROM incidents WHERE state='resolved' AND accepted_at < ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.producer=incidents.producer AND d.incident=incidents.incident AND d.state IN ('pending','uncertain'))",[now()-self.config.retention_seconds])?;

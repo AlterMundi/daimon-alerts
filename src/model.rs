@@ -8,6 +8,8 @@ pub const SCHEMA: &str = "daimon-alerts/v1";
 pub const CONTRACT_REVISION: &str = "1.1";
 pub const RECEIPT_OUTCOMES: &[&str] = &["delivered", "uncertain", "failed", "withheld"];
 pub const DELIVERY_STATES: &[&str] = &["pending", "uncertain", "delivered", "failed", "withheld"];
+/// From the least to the most grave.
+pub const SEVERITIES: &[&str] = &["info", "warning", "error", "critical"];
 pub const CODES: &[&str] = &[
     "payment_required",
     "quota_exhausted",
@@ -82,7 +84,7 @@ impl IncidentInput {
             ]
             .into_iter()
             .all(|s| id(s))
-            && ["info", "warning", "error", "critical"].contains(&self.severity.as_str())
+            && SEVERITIES.contains(&self.severity.as_str())
             && CODES.contains(&self.problem_code.as_str())
             && ["open", "resolved"].contains(&self.processing_state.as_str())
             && plain(&self.summary, 280)
