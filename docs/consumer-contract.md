@@ -88,8 +88,10 @@ than every open intent it already has for that adapter gets one more, with its o
 ID and the projection of that moment, whatever became of the earlier ones: at most
 one per severity, so going up and down tells each height once. Other repeated
 observations or revision changes within the same processing state create no new
-notices. An earlier open intent still pending is not changed; a receiver that finds
-several of one incident sends the last and withholds the rest. Open and resolved
+notices. In the same transaction the service withholds the earlier open intent if
+nobody claimed it: `withheld` with no request and no receipt means that a graver one
+of the same incident replaced it, and at most one open intent per adapter waits. A
+claimed one is never changed. Open and resolved
 notices have distinct IDs. Receivers render the intent's captured projection so
 later revisions cannot turn a queued open notice into an unlabelled resolution.
 

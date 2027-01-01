@@ -137,29 +137,45 @@ class Contract(unittest.TestCase):
         value=dict(self.projection,severity=severity,revision=revision,summary=f'Fictional state {revision}.',**more)
         self.assertEqual(self.publish(value)[0],201 if revision==1 else 200)
         return [(d['projection']['severity'],d['state']) for d in self.call('GET',self.incident)[1]['deliveries']]
-    def test_a_rise_in_severity_is_delivered_once_with_its_own_text(self):
+    def test_a_rise_before_the_claim_replaces_the_waiting_notice(self):
         self.assertEqual(self.rise('warning',1),[('warning','pending')])
-        # The receiver read the warning and holds it while the incident gets worse.
-        first=self.pending()[0]; path='/v1/deliveries/'+first['delivery_id']
-        both=[('warning','pending'),('critical','pending')]
-        self.assertEqual(self.rise('critical',2),both)
-        self.assertTrue(self.call('POST',path+'/claim',{'request_id':'held-001'})[1]['dispatch_allowed'])
-        receipt=dict(request_id='held-001',outcome='withheld',withheld_reason='daimon_handles')
-        self.assertEqual(self.call('PUT',path+'/receipt',receipt)[0],200)
-        rest,=self.pending(); self.assertEqual(rest['projection']['summary'],'Fictional state 2.')
-        self.assertEqual(self.call('GET',self.incident)[1]['deliveries'][0]['projection'],first['projection'])
-        # Down, up again, a height in between, a new text and a restart tell nothing more.
+        first,=self.pending(); path='/v1/deliveries/'+first['delivery_id']
         told=[('warning','withheld'),('critical','pending')]
+        self.assertEqual(self.rise('critical',2),told)
+        # The receiver that read the warning comes late: it can send or hold nothing.
+        claim=self.call('POST',path+'/claim',{'request_id':'late-001'})[1]
+        self.assertEqual((claim['dispatch_allowed'],claim['state']),(False,'withheld'))
+        receipt=dict(request_id='late-001',outcome='withheld',withheld_reason='daimon_handles')
+        self.assertEqual(self.call('PUT',path+'/receipt',receipt)[1]['error'],'claim_conflict')
+        kept=self.call('GET',self.incident)[1]['deliveries'][0]
+        self.assertEqual(kept,dict(first,state='withheld'))
+        rest,=self.pending(); self.assertEqual(rest['projection']['summary'],'Fictional state 2.')
+        # Down, up again, a height in between, a new text and a restart tell nothing more.
         for revision,severity in enumerate(('warning','critical','error','critical','critical'),3):
             self.assertEqual(self.rise(severity,revision),told)
         self.process.kill(); self.process.communicate(); self.start()
         self.assertEqual(self.rise('critical',8),told)
-        self.assertEqual(self.rise('critical',8+1,processing_state='resolved'),told+[('critical','pending')])
-    def test_each_height_is_told_and_a_fall_or_an_end_is_no_rise(self):
-        self.rise('error',1)
-        self.assertEqual(self.rise('warning',2),[('error','pending')])
-        self.assertEqual(self.rise('critical',3),[('error','pending'),('critical','pending')])
-        self.assertEqual(len({d['delivery_id'] for d in self.pending()}),2)
+        self.assertEqual(self.rise('critical',9,processing_state='resolved'),told+[('critical','pending')])
+    def test_a_rise_after_the_claim_is_told_apart(self):
+        self.rise('warning',1)
+        first,=self.pending(); path='/v1/deliveries/'+first['delivery_id']
+        self.assertTrue(self.call('POST',path+'/claim',{'request_id':'sent-001'})[1]['dispatch_allowed'])
+        self.assertEqual(self.rise('error',2),[('warning','uncertain'),('error','pending')])
+        receipt=dict(request_id='sent-001',outcome='delivered',message_ref='message-001',destination_ref='human-001')
+        self.assertEqual(self.call('PUT',path+'/receipt',receipt)[0],200)
+        self.assertEqual(self.rise('warning',3),[('warning','delivered'),('error','pending')])
+        self.assertEqual(self.rise('critical',4),[('warning','delivered'),('error','withheld'),('critical','pending')])
+        self.assertEqual(len({d['delivery_id'] for d in self.call('GET',self.incident)[1]['deliveries']}),3)
+    def test_a_claim_and_a_rise_at_once_leave_one_true_outcome(self):
+        for n in range(12):
+            self.incident=f'/v1/incidents/fictional-hmk/race-{n}'; self.projection['incident_id']=f'race-{n}'
+            self.rise('warning',1)
+            first=self.call('GET',self.incident)[1]['deliveries'][0]; path='/v1/deliveries/'+first['delivery_id']
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                claim=pool.submit(self.call,'POST',path+'/claim',{'request_id':'race-001'}); told=pool.submit(self.rise,'critical',2)
+                allowed=claim.result()[1]['dispatch_allowed']; told.result()
+            states=[(d['projection']['severity'],d['state']) for d in self.call('GET',self.incident)[1]['deliveries']]
+            self.assertEqual(states,[('warning','uncertain' if allowed else 'withheld'),('critical','pending')])
     def test_denial_body_limits_filters_privacy(self):
         self.publish()
         self.assertEqual(self.call('GET',self.incident,actor='denied')[0],404)

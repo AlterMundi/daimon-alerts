@@ -247,6 +247,10 @@ impl Store {
                         .as_bytes(),
                     )
                 } else if Self::graver_than_told(tx, &value, &route.adapter_id)? {
+                    // The graver notice replaces one that nobody claimed yet, in
+                    // this transaction: at most one open notice waits. A claimed
+                    // one stays as it is.
+                    tx.execute("UPDATE deliveries SET state='withheld' WHERE producer=? AND incident=? AND adapter=? AND state='pending'",params![producer,incident,route.adapter_id])?;
                     hash(
                         serde_json::to_string(&(
                             producer,
