@@ -83,8 +83,13 @@ response. A lost upsert response can safely be retried with identical content.
 ## Delivery and acknowledgment are independent
 
 The service creates one intent per incident state transition and configured
-scope/adapter, transactionally with acceptance. Repeated observations or revision
-changes within the same processing state create no new notices. Open and resolved
+scope/adapter, transactionally with acceptance. An open incident that becomes graver
+than every open intent it already has for that adapter gets one more, with its own
+ID and the projection of that moment, whatever became of the earlier ones: at most
+one per severity, so going up and down tells each height once. Other repeated
+observations or revision changes within the same processing state create no new
+notices. An earlier open intent still pending is not changed; a receiver that finds
+several of one incident sends the last and withholds the rest. Open and resolved
 notices have distinct IDs. Receivers render the intent's captured projection so
 later revisions cannot turn a queued open notice into an unlabelled resolution.
 
