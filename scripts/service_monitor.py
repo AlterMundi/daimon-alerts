@@ -21,7 +21,7 @@ from client import Client, NoRedirect, Unavailable, private_text
 
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch('[A-Za-z0-9_-]{1,70}', value):
-        raise ValueError('bounded opaque identifier required')
+        raise Refused('bounded opaque identifier required')
 
 
 def local_url(value):
@@ -541,6 +541,10 @@ REASONS = {'healthy', 'standby', 'unit_inactive', 'health_unavailable', 'observa
 CODE_FIELDS = {'command', 'receiving_command'}
 
 
+class Refused(ValueError):
+    """A selection refused for a reason written here, with no value of it."""
+
+
 class BindingChanged(ValueError):
     pass
 
@@ -561,21 +565,23 @@ class Monitor:
         profile_checks = sum(t.get('kind') == 'profile_renewal' for t in targets)
         gateway_checks = sum(t.get('kind') == 'gateway_supervision' for t in targets)
         if gateway_checks > 4:
-            raise ValueError('at most four Gateway supervision checks per observer')
+            raise Refused('at most four Gateway supervision checks per observer')
         attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
         # One supervised unit per embodiment body: a host with several bodies
-        # needs each body's own liveness, so allow up to 12 more unit checks.
-        unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 12)
+        # needs each body's own liveness, so allow up to 24 more unit checks.
+        unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 24)
         # A stopped timer is heard only by the check of its own job.
         scheduled_checks = min(sum(t.get('kind') == 'scheduled_job' for t in targets), 12)
-        if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
-                or not 1 <= len(targets) <= (16 + gateway_checks + app_checks + dmk_checks
-                                             + attention_checks + profile_checks + unit_checks
-                                             + scheduled_checks)
-                or len({t['id'] for t in targets}) != len(targets)):
-            raise ValueError('bounded unique target selection required')
+        most = (16 + gateway_checks + app_checks + dmk_checks + attention_checks + profile_checks
+                + unit_checks + scheduled_checks)
+        if app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4:
+            raise Refused('too many checks of one kind')
+        if not 1 <= len(targets) <= most:
+            raise Refused(f'{len(targets)} targets selected; from 1 to {most} fit this selection')
+        if len({t['id'] for t in targets}) != len(targets):
+            raise Refused('a target identifier is repeated')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
-            raise ValueError('at most four external HTTPS health endpoints per observer')
+            raise Refused('at most four external HTTPS health endpoints per observer')
         for target in targets:
             identifier(target['id']); identifier(target['resource_ref'])
             if target['kind'] in ('provider_auth', 'dmk_lifecycle', 'profile_renewal', 'gateway_supervision',
@@ -585,7 +591,7 @@ class Monitor:
                         or not isinstance(command, list) or not 1 <= len(command) <= 24
                         or any(not isinstance(arg, str) or not arg or len(arg) > 4096 for arg in command)
                         or not Path(command[0]).is_absolute()):
-                    raise ValueError('explicit bounded health adapter required')
+                    raise Refused('explicit bounded health adapter required')
             elif target['kind'] == 'conversation_access':
                 command = target.get('command')
                 if (set(target) != {'id', 'resource_ref', 'kind', 'command'}
@@ -595,7 +601,7 @@ class Monitor:
                         or len(set(command[2:])) != len(command[2:])
                         or any(not re.fullmatch(r'https://[a-z0-9-]{1,63}\.dmn\.homes', origin)
                                for origin in command[2:])):
-                    raise ValueError('select one owning Conversation access probe and fixed Home roster')
+                    raise Refused('select one owning Conversation access probe and fixed Home roster')
             elif target['kind'] in ('webbridge', 'http_health', 'home_catalog'):
                 local_url(target['base_url'])
             elif target['kind']=='https_health_group':
@@ -604,41 +610,41 @@ class Monitor:
                         or set(target)-{'id','resource_ref','kind','endpoints','enabled'}
                         or type(target.get('enabled',True)) is not bool
                         or not isinstance(entries,list) or not 1<=len(entries)<=4):
-                    raise ValueError('bounded explicit HTTPS endpoint group required')
+                    raise Refused('bounded explicit HTTPS endpoint group required')
                 ids=set();urls=set()
                 for entry in entries:
                     if not isinstance(entry,dict) or set(entry)!={'id','url'}:
-                        raise ValueError('closed HTTPS health endpoint required')
+                        raise Refused('closed HTTPS health endpoint required')
                     identifier(entry['id'])
                     url=entry['url']
                     if not isinstance(url,str) or len(url)>2048:
-                        raise ValueError('bounded HTTPS health URL required')
+                        raise Refused('bounded HTTPS health URL required')
                     u=urllib.parse.urlsplit(url)
                     _=u.port  # Validate malformed/out-of-range ports before probing.
                     if (u.scheme!='https' or not u.hostname or u.username or u.password
                             or u.query or u.fragment or not u.path.endswith('/health')
                             or any(c.isspace() for c in url)):
-                        raise ValueError('explicit credential-free HTTPS health required')
+                        raise Refused('explicit credential-free HTTPS health required')
                     if entry['id'] in ids or url in urls:
-                        raise ValueError('unique HTTPS endpoints required')
+                        raise Refused('unique HTTPS endpoints required')
                     ids.add(entry['id']);urls.add(url)
             elif target['kind'] == 'native_codex':
                 if (not Path(target['binary']).is_absolute()
                         or target.get('scope', 'system') not in ('user','system')
                         or not re.fullmatch('[A-Za-z0-9_.@:-]+\\.service',target['unit'])):
-                    raise ValueError('explicit native binary and service required')
+                    raise Refused('explicit native binary and service required')
             elif target['kind'] == 'host_memory':
                 if not 0 < target['full_avg60_percent'] <= 100:
-                    raise ValueError('bounded host memory stall threshold required')
+                    raise Refused('bounded host memory stall threshold required')
             elif target['kind'] == 'cgroup_memory':
                 if (not Path(target['cgroup_root']).is_absolute()
                         or not 0 < target['full_avg60_percent'] <= 100):
-                    raise ValueError('explicit cgroup and bounded stall threshold required')
+                    raise Refused('explicit cgroup and bounded stall threshold required')
             elif target['kind'] == 'enrollment_registry':
                 if (not Path(target['registry']).is_absolute()
                         or not Path(target['incus_binary']).is_absolute()
                         or not 0 < target['full_avg60_percent'] <= 100):
-                    raise ValueError('explicit enrollment registry and Incus required')
+                    raise Refused('explicit enrollment registry and Incus required')
             elif target['kind'] == 'scheduled_job':
                 trigger=target.get('trigger_unit',target['unit'])
                 if (target.get('scope') not in ('user', 'system')
@@ -649,31 +655,31 @@ class Monitor:
                         or not 60 <= target['max_age_seconds'] <= 172800
                         or type(target['max_run_seconds']) is not int
                         or not 10 <= target['max_run_seconds'] <= 3600):
-                    raise ValueError('explicit bounded scheduled service/timer required')
+                    raise Refused('explicit bounded scheduled service/timer required')
             elif target['kind'] == 'unit':
                 if target.get('scope', 'user') not in ('user', 'system'):
-                    raise ValueError('explicit user/system unit scope required')
+                    raise Refused('explicit user/system unit scope required')
                 if not re.fullmatch('[A-Za-z0-9_.@:-]+\\.service', target['unit']):
-                    raise ValueError('explicit service unit required')
+                    raise Refused('explicit service unit required')
                 if 'receiving_command' in target:
                     command = target['receiving_command']
                     if (not isinstance(command, list) or not 1 <= len(command) <= 8
                             or any(not isinstance(arg, str) or not arg or len(arg) > 4096 for arg in command)
                             or not Path(command[0]).is_absolute()):
-                        raise ValueError('explicit bounded Matrix health adapter required')
+                        raise Refused('explicit bounded Matrix health adapter required')
             else:
-                raise ValueError('unsupported health probe')
+                raise Refused('unsupported health probe')
         # Demand policy changes observation, not target/producer identity. Keep
         # the existing incident journal and pending revisions across adoption.
         demand = config.get('demand_units', {})
         if not isinstance(demand, dict):
-            raise ValueError('explicit demand unit mapping required')
+            raise Refused('explicit demand unit mapping required')
         by_id = {t['id']: t for t in targets}
         for target_id, unit in demand.items():
             if (target_id not in by_id or by_id[target_id]['kind'] != 'webbridge'
                     or not isinstance(unit, str)
                     or not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.service', unit)):
-                raise ValueError('on-demand policy requires an existing browser and user unit')
+                raise Refused('on-demand policy requires an existing browser and user unit')
     def __init__(self, config, client=None):
         self.validate(config)
         self.config = config
@@ -1605,8 +1611,10 @@ def main():
             monitor.heartbeat_report()
         print(json.dumps(result))
         return 0 if result['service_state'] == 'available' else 2
-    except (OSError, ValueError, KeyError, TypeError, Unavailable):
-        print(json.dumps({'service_state': 'unavailable', 'reason': 'configuration_or_observation_unavailable'}))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, Unavailable) as error:
+        # Only reasons written in this file: any other text can carry a path or a value.
+        print(json.dumps({'service_state': 'unavailable', 'reason': 'configuration_or_observation_unavailable',
+                          'detail': str(error) if isinstance(error, Refused) else 'unexpected failure'}))
         return 2
     finally:
         if monitor:

@@ -464,6 +464,11 @@ conversation text or the memory store, starts a worker or invokes a provider. Us
 and a private operator-owned SysOps inventory. Extend the current observer
 binding through `--extend-to` so existing incident revisions are preserved.
 
+Never edit the selected configuration in place to add a target. Write the new
+selection beside it and run `--extend-to`: a selection that does not fit is
+refused there, with the reason in `detail`, and the running observer keeps the
+earlier one. A refused selection in use stops every check, not only the new one.
+
 A missing review schedule, unreadable or stale evidence, and an incomplete
 review are separate observations. Healthy requires a fresh worker receipt
 with capture, organization, indexing and backup evidence. The live embedding
