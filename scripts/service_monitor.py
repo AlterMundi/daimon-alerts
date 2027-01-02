@@ -564,16 +564,18 @@ class Monitor:
             raise ValueError('at most four Gateway supervision checks per observer')
         attention_checks = sum(t.get('kind') in ('attention_heartbeat', 'mailbox_backlog') for t in targets)
         # One supervised unit per embodiment body: a host with several bodies
-        # needs each body's own liveness, so allow up to 12 more unit checks.
-        unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 12)
+        # needs each body's own liveness, so allow up to 24 more unit checks.
+        unit_checks = min(sum(t.get('kind') == 'unit' for t in targets), 24)
         # A stopped timer is heard only by the check of its own job.
         scheduled_checks = min(sum(t.get('kind') == 'scheduled_job' for t in targets), 12)
-        if (app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4
-                or not 1 <= len(targets) <= (16 + gateway_checks + app_checks + dmk_checks
-                                             + attention_checks + profile_checks + unit_checks
-                                             + scheduled_checks)
-                or len({t['id'] for t in targets}) != len(targets)):
-            raise ValueError('bounded unique target selection required')
+        most = (16 + gateway_checks + app_checks + dmk_checks + attention_checks + profile_checks
+                + unit_checks + scheduled_checks)
+        if app_checks > 1 or dmk_checks > 8 or profile_checks > 16 or attention_checks > 4:
+            raise ValueError('too many checks of one kind')
+        if not 1 <= len(targets) <= most:
+            raise ValueError(f'{len(targets)} targets selected; from 1 to {most} fit this selection')
+        if len({t['id'] for t in targets}) != len(targets):
+            raise ValueError('a target identifier is repeated')
         if sum(len(t['endpoints']) for t in targets if t.get('kind')=='https_health_group' and isinstance(t.get('endpoints'),list))>4:
             raise ValueError('at most four external HTTPS health endpoints per observer')
         for target in targets:
@@ -1605,8 +1607,10 @@ def main():
             monitor.heartbeat_report()
         print(json.dumps(result))
         return 0 if result['service_state'] == 'available' else 2
-    except (OSError, ValueError, KeyError, TypeError, Unavailable):
-        print(json.dumps({'service_state': 'unavailable', 'reason': 'configuration_or_observation_unavailable'}))
+    except (OSError, ValueError, KeyError, TypeError, Unavailable) as error:
+        # The journal of this unit is the operator's own: say what was refused.
+        print(json.dumps({'service_state': 'unavailable', 'reason': 'configuration_or_observation_unavailable',
+                          'detail': f'{type(error).__name__}: {error}'[:300]}))
         return 2
     finally:
         if monitor:

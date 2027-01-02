@@ -1,6 +1,7 @@
 """Critical-service truth, durable transitions and exact uncertain replay."""
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -612,9 +613,9 @@ class Probes(unittest.TestCase):
             cfg = configuration(Path(directory))
             others = [dict(id=f'web-{i}', resource_ref='fictional-host', kind='http_health',
                            base_url='http://127.0.0.1:10086') for i in range(4)]
-            Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(24)]))
+            Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(36)]))
             with self.assertRaises(ValueError):
-                Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(25)]))
+                Monitor.validate(dict(cfg, targets=others + [unit(i) for i in range(37)]))
             with self.assertRaises(ValueError):
                 Monitor.validate(dict(cfg, targets=[dict(t, id=f'web-{i}') for i, t in
                                                     enumerate(others * 5)]))
@@ -625,10 +626,24 @@ class Probes(unittest.TestCase):
             job = lambda i: dict(id=f'job-{i}', resource_ref='host', kind='scheduled_job', scope='user', timer='job.timer',
                                  unit='job.service', max_age_seconds=7200, max_run_seconds=300)
             unit = lambda i: dict(id=f'unit-{i}', resource_ref='host', kind='unit', unit='body.service')
-            Monitor.validate(dict(cfg, targets=[unit(i) for i in range(28)] + [job(i) for i in range(12)]))
-            for units, jobs in ((28, 13), (29, 12)):
+            Monitor.validate(dict(cfg, targets=[unit(i) for i in range(40)] + [job(i) for i in range(12)]))
+            for units, jobs in ((40, 13), (41, 12)):
                 with self.subTest(units=units, jobs=jobs), self.assertRaises(ValueError):
                     Monitor.validate(dict(cfg, targets=[unit(i) for i in range(units)] + [job(i) for i in range(jobs)]))
+
+    def test_a_refused_selection_says_why(self):
+        units=[dict(id=f'u{i}',resource_ref=f'u{i}',kind='unit',unit=f'u{i}.service') for i in range(42)]
+        base=dict(producer_id='p',observer_id='o',receiving_scope='s')
+        Monitor.validate(dict(base,targets=units[:40]))
+        for targets,why in ((units[:41],'41 targets selected; from 1 to 40 fit'),
+                            (units[:2]+units[:1],'identifier is repeated')):
+            with self.subTest(why=why),tempfile.TemporaryDirectory() as directory:
+                config=Path(directory)/'config.json'
+                config.write_text(json.dumps(dict(base,targets=targets)));config.chmod(0o600)
+                ran=subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/'scripts/service_monitor.py'),'--config',str(config)],
+                                   capture_output=True,text=True)
+                self.assertEqual(ran.returncode,2)
+                self.assertIn(why,json.loads(ran.stdout)['detail'])
 
     def test_explicit_https_group_is_bounded_and_credential_free(self):
         target=dict(id='deployment',resource_ref='fictional-host',kind='https_health_group',
