@@ -307,9 +307,9 @@ atomically recording the binding extension; exact retries use that receipt.
 Select NEW only after acknowledgment. History and pending work are preserved;
 this does not install another timer or authorize automatic repair. An
 observer accepts 16 targets of any kind. Some kinds make room for themselves
-beyond those, each up to its own bound: 12 `unit`, 12 `scheduled_job`, and the
+beyond those, each up to its own bound: 24 `unit`, 12 `scheduled_job`, and the
 Gateway, application, DMK, profile and attention checks (`Monitor.validate`
-holds the numbers). A thirteenth of a kind takes one of the 16. The last 32
+holds the numbers). One beyond its bound takes one of the 16. The last 32
 extension receipts are kept.
 
 To remove a check whose service was retired, prepare NEW without that target and

@@ -636,7 +636,10 @@ class Probes(unittest.TestCase):
         base=dict(producer_id='p',observer_id='o',receiving_scope='s')
         Monitor.validate(dict(base,targets=units[:40]))
         for targets,why in ((units[:41],'41 targets selected; from 1 to 40 fit'),
-                            (units[:2]+units[:1],'identifier is repeated')):
+                            (units[:2]+units[:1],'identifier is repeated'),
+                            ([dict(units[0],scope='private-value')],'explicit user/system unit scope required'),
+                            ([dict(units[0],id='private value')],'opaque identifier required'),
+                            ('private-value','unexpected failure')):
             with self.subTest(why=why),tempfile.TemporaryDirectory() as directory:
                 config=Path(directory)/'config.json'
                 config.write_text(json.dumps(dict(base,targets=targets)));config.chmod(0o600)
@@ -644,6 +647,11 @@ class Probes(unittest.TestCase):
                                    capture_output=True,text=True)
                 self.assertEqual(ran.returncode,2)
                 self.assertIn(why,json.loads(ran.stdout)['detail'])
+                self.assertNotIn('private',ran.stdout+ran.stderr)
+        ran=subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/'scripts/service_monitor.py'),
+                            '--config','/nowhere/private.json'],capture_output=True,text=True)
+        self.assertEqual(json.loads(ran.stdout)['detail'],'unexpected failure')
+        self.assertNotIn('private',ran.stdout+ran.stderr)
 
     def test_explicit_https_group_is_bounded_and_credential_free(self):
         target=dict(id='deployment',resource_ref='fictional-host',kind='https_health_group',
